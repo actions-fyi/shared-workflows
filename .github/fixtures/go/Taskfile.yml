@@ -1,0 +1,7 @@
+# Defines no ci task, so _go.yml runs the plain Go checks on this module instead.
+version: "3"
+
+tasks:
+  test:
+    cmds:
+      - go test ./...

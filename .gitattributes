@@ -1,0 +1,3 @@
+# The Go fixtures are test data for go.yml, not this repository's code. As vendored files, the
+# languages API doesn't count them, so _codeql.yml doesn't try to build Go here.
+.github/fixtures/go*/** linguist-vendored

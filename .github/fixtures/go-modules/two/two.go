@@ -1,0 +1,7 @@
+// Package two is one of two independent modules of the go-modules fixture, each checked by a job of its own.
+package two
+
+// Name returns the module's name.
+func Name() string {
+	return "two"
+}
