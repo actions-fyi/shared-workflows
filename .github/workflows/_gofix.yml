@@ -1,0 +1,330 @@
+name: Go Fix
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and fixes a pull request's Go modules, then hands the result to
+# autofix.ci, whose GitHub App commits it. Callers call it by full path and tag. It runs as part of
+# the caller's run: the caller's event, token and secrets. This repository's fixtures are all under
+# .github/, which autofix.ci can't change, so it has no caller of its own.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# autofix.ci identifies the run by its workflow name, which a called workflow takes from its caller,
+# so only the caller must be named `autofix.ci`. The app must also be installed in the repository
+# (https://autofix.ci/setup). It can't be an org ruleset workflow: the app needs a workflow in the
+# repository itself, so repositories get a caller from the gofix.yml template of actions-fyi/.github.
+# A repository has one autofix.ci workflow: one that also formats with oxfmt combines both in a
+# workflow of its own instead of adding both templates.
+#
+# It finds the modules the way _go.yml does, and with the same rules: those go.work uses, or every
+# tracked go.mod outside testdata, vendor and directories starting with . or _. Then:
+# - Where the working directory's Taskfile defines the task input, fix by default, it runs that
+#   task instead, and the Taskfile decides what is fixed. Task comes from a go.mod's tool
+#   directive, or TASK_VERSION below, as in _go.yml.
+# - Otherwise, in each module: go mod tidy, then golangci-lint run --fix, which applies the fixes
+#   its linters offer, then golangci-lint fmt, which runs the formatters the repository's
+#   .golangci.yml configures, and gofmt where it configures none. golangci-lint runs in
+#   GOLANGCI_LINT_VERSION below, the version _go.yml's lint job enforces, so the fix matches the
+#   check. Issues the linters can't fix are left for a person, and the check reports them.
+#
+# autofix-ci/action refuses a diff that touches .github/ ("not allowed to modify the .github
+# directory"), so changes under .github/ are discarded before the handover, and everything else is
+# still fixed.
+#
+# The job runs the repository's code: the Taskfile's task, and plugins golangci-lint's config can
+# load. So it holds a read-only token and no secrets, and checks out without persisting credentials.
+# The go command runs with GOTOOLCHAIN=auto, so each module is fixed with the Go its go.mod asks
+# for, fetched as a module and verified like the others.
+#
+# Caching: it restores the module, build and golangci-lint caches _go.yml saves, the default
+# branch's included, and saves only the installed tools; see _go.yml. It runs on pull requests only,
+# whose caches no other pull request or branch reads.
+#
+# The calling job must grant what the fix job declares:
+#   contents: read  # check the repository out
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: >-
+          The directory to fix, relative to the repository's root: the one that holds go.work, the
+          Taskfile, or the modules, at any depth below it.
+        type: string
+        required: false
+        default: .
+      task:
+        description: >-
+          The task of the working directory's Taskfile that fixes the repository. Where the
+          Taskfile doesn't define it, or there's none, go mod tidy and golangci-lint run instead.
+          Empty turns Task mode off.
+        type: string
+        required: false
+        default: fix
+
+permissions: {}
+
+env:
+  # The Task of a repository without a tool directive for it; the same as in _go.yml.
+  # renovate: datasource=go depName=github.com/go-task/task/v3
+  TASK_VERSION: v3.54.0
+  # The same as in _go.yml, so the fix matches what its lint job enforces.
+  # renovate: datasource=go depName=github.com/golangci/golangci-lint/v2
+  GOLANGCI_LINT_VERSION: v2.15.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fix:
+    name: Go
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 20
+    concurrency:
+      group: gofix-${{ github.ref }}-${{ inputs.working-directory }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # Check the repository out
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Only reads files; nothing from the repository runs here. The outputs are paths checked
+      # against a strict pattern, and fixed words.
+      - name: Find Modules
+        id: project
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          TASK: ${{ inputs.task }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          valid() {
+            [[ "$1" =~ ^[A-Za-z0-9._/-]+$ && ! "$1" =~ (^|/)\.\.(/|$) && "$1" != /* ]]
+          }
+          base="$(git rev-parse --show-prefix)"
+          base="${base%/}"
+          modules=()
+          workspace=false
+          if [[ -f go.work ]]; then
+            workspace=true
+            while IFS= read -r module; do
+              module="${module#./}"
+              module="${module%/}"
+              [[ -z "$module" ]] && module="."
+              valid "$module" || fail "go.work uses $module, which isn't a relative path of letters, digits and . _ / -."
+              [[ -f "$module/go.mod" ]] || fail "go.work uses $module, which holds no go.mod."
+              modules+=("$module")
+            done < <(awk '
+              { sub(/\/\/.*/, "") }
+              block && /\)/ { block = 0; next }
+              block { gsub(/[[:space:]"`]/, ""); if ($0 != "") print; next }
+              /^[[:space:]]*use[[:space:]]*\(/ { block = 1; next }
+              /^[[:space:]]*use[[:space:]]+/ {
+                sub(/^[[:space:]]*use[[:space:]]+/, ""); gsub(/[[:space:]"`]/, "")
+                if ($0 != "") print
+              }' go.work)
+          else
+            while IFS= read -r -d '' file; do
+              [[ "${file##*/}" == go.mod ]] || continue
+              module="$(dirname -- "$file")"
+              skip=false
+              IFS=/ read -r -a parts <<< "$module"
+              for part in "${parts[@]}"; do
+                [[ "$part" == testdata || "$part" == vendor || "$part" == _* \
+                  || ( "$part" == .* && "$part" != . ) ]] && skip=true
+              done
+              [[ "$skip" == true ]] && continue
+              valid "$module" || fail "The module in $module has a path outside letters, digits and . _ / -."
+              modules+=("$module")
+            done < <(git ls-files -z -- ':(glob)**/go.mod')
+          fi
+          (( ${#modules[@]} > 0 )) || fail "There's no Go module in $WORKING_DIRECTORY to fix."
+
+          mode=go
+          if [[ -n "$TASK" ]]; then
+            [[ "$TASK" =~ ^[A-Za-z0-9_.:-]+$ ]] \
+              || fail "The task input must be a task name of letters, digits and _ . : -."
+            for name in Taskfile.yml taskfile.yml Taskfile.yaml taskfile.yaml Taskfile.dist.yml \
+                taskfile.dist.yml Taskfile.dist.yaml taskfile.dist.yaml; do
+              [[ -f "$name" ]] || continue
+              yq --version | grep -q mikefarah \
+                || fail "This workflow reads the Taskfile with mikefarah's yq, which the runner doesn't have."
+              defined="$(yq '.tasks | has(strenv(TASK))' "$name")" || fail "$name isn't valid YAML."
+              [[ "$defined" == true ]] && mode=task
+              break
+            done
+          fi
+          task_tool=false
+          if [[ "$mode" == task ]]; then
+            candidates=(go.mod)
+            [[ "$workspace" == true ]] && candidates+=("${modules[@]/%//go.mod}")
+            for file in "${candidates[@]}"; do
+              if [[ -f "$file" ]] && awk '
+                  { sub(/\/\/.*/, "") }
+                  block && /\)/ { block = 0; next }
+                  block && $1 == "github.com/go-task/task/v3/cmd/task" { found = 1 }
+                  /^[[:space:]]*tool[[:space:]]*\(/ { block = 1; next }
+                  $1 == "tool" && $2 == "github.com/go-task/task/v3/cmd/task" { found = 1 }
+                  END { exit !found }' "$file"; then
+                task_tool=true
+                break
+              fi
+            done
+          fi
+
+          # setup-go installs one Go; GOTOOLCHAIN=auto switches to a newer one where a module asks.
+          if [[ "$workspace" == true ]]; then
+            version_file=go.work
+          elif [[ -f go.mod ]]; then
+            version_file=go.mod
+          else
+            version_file="${modules[0]}/go.mod"
+          fi
+          sums=()
+          for module in "${modules[@]}"; do
+            [[ -f "$module/go.sum" ]] && sums+=("$module/go.sum")
+          done
+          [[ "$workspace" == true && -f go.work.sum ]] && sums+=(go.work.sum)
+          {
+            echo "mode=$mode"
+            echo "modules=${modules[*]}"
+            echo "task-tool=$task_tool"
+            echo "version-file=${base:+$base/}$version_file"
+            echo "hash=$(cat -- "${sums[@]}" /dev/null | sha256sum | cut -c1-16)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Set Up Go
+        id: go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: ${{ steps.project.outputs.version-file }}
+          cache: false
+      # The caches _go.yml saves, restored only; the tools are saved, keyed on their versions.
+      - name: Prepare Caches
+        id: cache
+        env:
+          GO_VERSION: ${{ steps.go.outputs.go-version }}
+          HASH: ${{ steps.project.outputs.hash }}
+          MODE: ${{ steps.project.outputs.mode }}
+          TASK_TOOL: ${{ steps.project.outputs.task-tool }}
+        run: |
+          os="${RUNNER_OS}-${RUNNER_ARCH}"
+          # Task mode needs Task, unless a go.mod declares it as a tool; Go mode needs golangci-lint.
+          tools=(golangci-lint@"$GOLANGCI_LINT_VERSION")
+          if [[ "$MODE" == task ]]; then
+            tools=()
+            [[ "$TASK_TOOL" != true ]] && tools=(task@"$TASK_VERSION")
+          fi
+          tools_key=""
+          (( ${#tools[@]} > 0 )) && tools_key="go-tools-$os-$(echo "${tools[*]}" | sha256sum | cut -c1-16)"
+          {
+            echo "modules-key=go-mod-$os-$HASH"
+            echo "modules-prefix=go-mod-$os-"
+            echo "build-prefix=go-build-$os-go$GO_VERSION-"
+            echo "lint-prefix=golangci-lint-$os-$GOLANGCI_LINT_VERSION-"
+            echo "tools-key=$tools_key"
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+            echo "tools=$RUNNER_TEMP/go-tools"
+            echo "lint-cache=$RUNNER_TEMP/golangci-lint-cache"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "GOTOOLCHAIN=auto"
+            echo "GOLANGCI_LINT_CACHE=$RUNNER_TEMP/golangci-lint-cache"
+          } >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/go-tools" >> "$GITHUB_PATH"
+      - name: Restore Module Cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gomodcache }}
+          key: ${{ steps.cache.outputs.modules-key }}
+          restore-keys: ${{ steps.cache.outputs.modules-prefix }}
+      # The keys are prefixes, which never match exactly, so the newest cache is restored.
+      - name: Restore Build Cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gocache }}
+          key: ${{ steps.cache.outputs.build-prefix }}
+          restore-keys: ${{ steps.cache.outputs.build-prefix }}
+      - name: Restore Lint Cache
+        if: steps.project.outputs.mode == 'go'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.lint-cache }}
+          key: ${{ steps.cache.outputs.lint-prefix }}
+          restore-keys: ${{ steps.cache.outputs.lint-prefix }}
+      - name: Restore Tools
+        id: tools
+        if: steps.cache.outputs.tools-key != ''
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.tools }}
+          key: ${{ steps.cache.outputs.tools-key }}
+      # From the module proxy, verified by the checksum database; see _go.yml.
+      - name: Install Tools
+        if: steps.cache.outputs.tools-key != '' && steps.tools.outputs.cache-hit != 'true'
+        env:
+          GOBIN: ${{ steps.cache.outputs.tools }}
+          MODE: ${{ steps.project.outputs.mode }}
+          TASK_TOOL: ${{ steps.project.outputs.task-tool }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          if [[ "$MODE" == task ]]; then
+            go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
+          else
+            go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$GOLANGCI_LINT_VERSION"
+          fi
+      - name: Save Tools
+        if: steps.cache.outputs.tools-key != '' && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.tools }}
+          key: ${{ steps.cache.outputs.tools-key }}
+      - name: Run Task
+        if: steps.project.outputs.mode == 'task'
+        env:
+          TASK: ${{ inputs.task }}
+          TASK_TOOL: ${{ steps.project.outputs.task-tool }}
+        run: |
+          task=(task)
+          [[ "$TASK_TOOL" == true ]] && task=(go tool task)
+          "${task[@]}" --output group --output-group-begin '::group::task {{.TASK}}' \
+            --output-group-end '::endgroup::' "$TASK"
+      # golangci-lint exits with 1 when issues remain that it couldn't fix, which the check reports;
+      # anything else is a failure of the run itself.
+      - name: Fix Modules
+        if: steps.project.outputs.mode == 'go'
+        env:
+          MODULES: ${{ steps.project.outputs.modules }}
+        run: |
+          for module in $MODULES; do
+            echo "::group::Fix $module"
+            (
+              cd "$module"
+              go mod tidy
+              status=0
+              golangci-lint run --fix ./... || status=$?
+              if (( status != 0 && status != 1 )); then
+                echo "::error::golangci-lint run --fix failed in $module with exit code $status."
+                exit "$status"
+              fi
+              golangci-lint fmt ./...
+            )
+            echo "::endgroup::"
+          done
+      # autofix.ci can't change .github/; see the top.
+      - name: Drop Changes Under .github
+        working-directory: .
+        run: |
+          if [[ -d .github ]]; then
+            git checkout -- .github
+            git clean -fdq -- .github
+          fi
+      # Must stay the job's last step: it hands the working tree's changes to autofix.ci.
+      - name: Hand Over Fixes
+        uses: autofix-ci/action@v1.3.4

@@ -1,0 +1,66 @@
+name: Test
+# This repository's caller of its own shared workflow _go.yml, which holds the check; see there. It
+# calls the sibling with `$/`, so a pull request runs its own version of it. The org ruleset doesn't
+# run in this repository, so this caller covers its pull requests and merge groups.
+#
+# This repository has no Go module of its own, so the calls test the workflow's paths:
+# - No Module checks the repository's root, where every go.mod is under .github, which the search
+#   skips: the check is skipped and the call passes.
+# - Go Fixture checks .github/fixtures/go, one module whose Taskfile defines no ci task, so the
+#   plain Go checks and golangci-lint run.
+# - Workspace Fixture checks .github/fixtures/go-workspace, whose go.work uses two modules, one
+#   requiring the other: one job checks both.
+# - Modules Fixture checks .github/fixtures/go-modules, two modules without a go.work, and a
+#   broken one under testdata, which the search skips: a job for each of the two.
+# - Task Fixture checks .github/fixtures/go-task, whose Taskfile defines ci: Task of TASK_VERSION
+#   runs it, since go.mod declares no tool directive for Task, and the coverage profile it writes
+#   is handed on.
+on:
+  pull_request:
+  merge_group:
+
+permissions: {}
+
+jobs:
+  no-module:
+    name: No Module
+    # What the jobs of _go.yml declare; a called job can't get more.
+    permissions:
+      contents: read # List the modules, and check the repository out
+    uses: $/.github/workflows/_go.yml
+
+  fixture:
+    name: Go Fixture
+    # What the jobs of _go.yml declare; a called job can't get more.
+    permissions:
+      contents: read # List the modules, and check the repository out
+    uses: $/.github/workflows/_go.yml
+    with:
+      working-directory: .github/fixtures/go
+
+  fixture-workspace:
+    name: Workspace Fixture
+    # What the jobs of _go.yml declare; a called job can't get more.
+    permissions:
+      contents: read # List the modules, and check the repository out
+    uses: $/.github/workflows/_go.yml
+    with:
+      working-directory: .github/fixtures/go-workspace
+
+  fixture-modules:
+    name: Modules Fixture
+    # What the jobs of _go.yml declare; a called job can't get more.
+    permissions:
+      contents: read # List the modules, and check the repository out
+    uses: $/.github/workflows/_go.yml
+    with:
+      working-directory: .github/fixtures/go-modules
+
+  fixture-task:
+    name: Task Fixture
+    # What the jobs of _go.yml declare; a called job can't get more.
+    permissions:
+      contents: read # List the modules, and check the repository out
+    uses: $/.github/workflows/_go.yml
+    with:
+      working-directory: .github/fixtures/go-task

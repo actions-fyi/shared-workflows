@@ -1,0 +1,18 @@
+# The ci task is the check: _go.yml runs it instead of the plain Go checks, and hands on the
+# coverage profile it writes to coverage.out.
+version: "3"
+
+tasks:
+  ci:
+    desc: Vet and test, with coverage
+    cmds:
+      - task: vet
+      - task: test
+
+  vet:
+    cmds:
+      - go vet ./...
+
+  test:
+    cmds:
+      - go test -covermode=atomic -coverprofile=coverage.out ./...

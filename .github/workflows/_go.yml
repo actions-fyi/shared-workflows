@@ -1,0 +1,807 @@
+name: Test
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and holds the check of Go modules: either the repository's own
+# Task entrypoint, or the plain Go checks. Workflows in other repositories, ruleset workflows
+# included, call it by full path and tag: in a ruleset workflow, GitHub resolves `$/` against the
+# target repository, where this file doesn't exist. This repository's own go.yml calls it with `$/`.
+# It runs as part of the caller's run, in the target repository's context: the caller's event,
+# token and secrets.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# Callers run it on pull_request and merge_group, and the template on pushes to the default branch,
+# which is also what seeds the build caches that pull requests start from; see Caching below.
+#
+# Callers can't filter by paths: a ruleset ignores paths filters, and a required check that never
+# runs would block merging. So the workflow always runs, and the project job decides whether there
+# is anything to check. If there's no Go module, the other jobs are skipped and the run still
+# succeeds, because the project job does.
+#
+# What the project job finds, in the working directory, without running anything from the
+# repository:
+# - The modules. A go.work there makes one workspace of the modules it uses, checked together in
+#   one job, each against the others' code on disk. Without one, every go.mod git tracks under the
+#   working directory is a module of its own, checked in a job of its own, in parallel. Like the go
+#   command, it skips directories named testdata or vendor and those starting with . or _. A
+#   module's path may hold only letters, digits and . _ / -.
+# - The mode. A Taskfile in the working directory whose own tasks define the task input, ci by
+#   default, makes it Task mode: one job runs that task, and the Taskfile decides what is checked
+#   and how it handles the modules. Otherwise, it's Go mode: the plain Go checks. Task's default
+#   task is never a fallback, because it's often a local command such as a watch or a server. The
+#   task must be defined in that Taskfile itself, not only in one it includes: it is read with yq,
+#   which doesn't resolve includes.
+#
+# In Task mode, Task comes from a tool directive for github.com/go-task/task/v3/cmd/task in the
+# working directory's go.mod, or in a go.mod of the workspace, and runs as `go tool task`: the
+# version the repository develops with, verified by its go.sum. Without one, TASK_VERSION below is
+# installed with go install, which the checksum database verifies, and a notice suggests adding the
+# directive. Each task's output is a collapsed group in the log.
+#
+# In Go mode, each module runs the checks of the checks input, in this order:
+# - verify: go mod verify, that the downloaded modules match go.sum.
+# - tidy: go mod tidy -diff, that go.mod and go.sum are tidy, without changing them. It needs
+#   Go 1.23 or later, and is skipped with a notice before that. In a workspace, each module must be
+#   tidy on its own, so a module must reach the workspace modules it requires through its own
+#   go.mod, with a replace directive or a published version: go.work alone isn't enough, and
+#   go mod tidy and go mod verify fail without it.
+# - format: gofmt -l on the module's Go files, which fails when it lists any.
+# - vet: go vet ./...
+# - build: go build ./...
+# - test: go test -race ./..., with a coverage profile.
+# Every check runs even after one failed, so a pull request sees all its failures at once; the job
+# summary lists each result. The lint job runs golangci-lint on each module, in parallel with the
+# checks, with the repository's .golangci.yml, .golangci.yaml, .golangci.toml or .golangci.json,
+# and with golangci-lint's standard linters without one. In Task mode it doesn't run: linting is
+# the Taskfile's to do. setup-go's problem matcher turns the file:line:column messages of all of
+# them into annotations.
+#
+# Both modes then fail when a tracked file changed: generated files that weren't committed, or a
+# task that rewrote go.mod. Untracked files are ignored, since build output often isn't in
+# .gitignore.
+#
+# Go comes from setup-go, in the version of go.work for a workspace and of each go.mod otherwise:
+# its toolchain directive, else its go directive. setup-go sets GOTOOLCHAIN=local, so the repository
+# runs on that Go. The tools this workflow installs, golangci-lint, Task without a tool directive,
+# and gocover-cobertura, run with GOTOOLCHAIN=auto instead: they need a newer Go than many
+# repositories, which the go command fetches as a module, verified like the others.
+#
+# Private modules aren't supported: the check holds no token that could read them, and the module
+# proxy and the checksum database don't serve them. Private repositories are: the checkout uses the
+# run's own token.
+#
+# The check and lint jobs run the repository's code, which a pull request, a Renovate update among
+# them, can change: its tests, its Taskfile, and the go command's toolchain choices. So they hold a
+# read-only token and no secrets, and check out without persisting credentials. The modules and the
+# tools are downloaded, and their caches saved, before any of the repository's code runs.
+#
+# Caching, in the Actions cache. GitHub scopes a cache to the ref that saved it, and a run reads
+# only its own ref's caches and those of the base and default branches: a pull request reads the
+# default branch's caches, and a cache saved by a pull request's code never reaches another pull
+# request or a branch.
+# - Modules (GOMODCACHE), keyed on the go.sum files of the job's modules, and go.work.sum. A pull
+#   request whose go.sum differs restores the newest module cache instead, and saves its own once
+#   it downloaded the difference. A push to the default branch restores only an exact match, so
+#   the cache it saves holds only the modules its go.sum lists, and doesn't grow with every update.
+# - Builds (GOCACHE), keyed on the Go version, the job's modules and the commit, so every push to the
+#   default branch saves a fresh one, and a pull request starts from the newest and recompiles only
+#   what it changed. Only pushes to the default branch save it: one per pull request push would fill
+#   the repository's cache quota and evict the default branch's. The go command trims entries
+#   unused for a few days by itself. A repository that only runs this from the org ruleset, on pull
+#   requests, gets no build cache: the template's push run is what saves it.
+# - Tools: the installed binaries, keyed on their versions.
+# - golangci-lint's analysis cache, keyed like the builds and saved like them.
+# The go command checks every module it downloads against go.sum and the checksum database, and
+# installs tools only after the same check. A build cache entry is keyed on the hash of its inputs.
+#
+# Coverage isn't reported here, because that takes a token that can write, which this run must
+# not hold. In Go mode the test check writes a coverage profile; in Task mode, the task writes one
+# to the coverage-file input, or no coverage is handed on. The job hands it on as the artifact
+# coverage.go, or coverage.go.<directory> for a job outside the root, which holds the profile as
+# deepsource.report, which DeepSource reads for Go, and a Cobertura XML conversion as
+# cobertura.xml, whose file names are relative to the repository's root. _coverage.yml reports it
+# from a run of its own, after this one; see there for the artifact's contract.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   contents: read  # project: list the modules; check, lint: check the repository out
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: >-
+          The directory to check, relative to the repository's root: the one that holds go.work,
+          the Taskfile, or the modules, at any depth below it.
+        type: string
+        required: false
+        default: .
+      task:
+        description: >-
+          The task of the working directory's Taskfile that checks the repository. Where the
+          Taskfile doesn't define it, or there's none, the plain Go checks run instead. Empty turns
+          Task mode off.
+        type: string
+        required: false
+        default: ci
+      checks:
+        description: >-
+          The plain Go checks to run on each module, in this order, separated by spaces or commas:
+          any of verify, tidy, format, vet, build and test.
+        type: string
+        required: false
+        default: verify tidy format vet build test
+      lint:
+        description: Whether to run golangci-lint on each module, in Go mode.
+        type: boolean
+        required: false
+        default: true
+      coverage-file:
+        description: >-
+          In Task mode, the Go coverage profile the task writes, relative to the working directory.
+          It is handed on to _coverage.yml when it exists.
+        type: string
+        required: false
+        default: coverage.out
+
+permissions: {}
+
+env:
+  # The Task of a repository without a tool directive for it.
+  # renovate: datasource=go depName=github.com/go-task/task/v3
+  TASK_VERSION: v3.54.0
+  # Also pinned in _gofix.yml, so the fix matches what the lint job enforces; Renovate updates
+  # both in one pull request.
+  # renovate: datasource=go depName=github.com/golangci/golangci-lint/v2
+  GOLANGCI_LINT_VERSION: v2.15.0
+  # Converts the coverage profile to Cobertura XML for GitHub Code Quality.
+  # renovate: datasource=go depName=github.com/boumenot/gocover-cobertura
+  GOCOVER_COBERTURA_VERSION: v1.5.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  project:
+    name: Find Modules
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    permissions:
+      contents: read # List the modules and read go.work and the Taskfile
+    outputs:
+      check: ${{ steps.project.outputs.check }}
+      mode: ${{ steps.project.outputs.mode }}
+      matrix: ${{ steps.project.outputs.matrix }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Only reads files; nothing from the repository runs here. The matrix holds paths that are
+      # checked against a strict pattern, and fixed words, never other text from the files.
+      - name: Find Modules
+        id: project
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          TASK: ${{ inputs.task }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [[ -d "$WORKING_DIRECTORY" ]] \
+            || fail "The working directory $WORKING_DIRECTORY doesn't exist."
+          cd "$WORKING_DIRECTORY"
+          where="$WORKING_DIRECTORY"
+          [[ "${where%/}" == "." ]] && where="the repository's root"
+          # The working directory relative to the repository's root, for the matrix's paths.
+          base="$(git rev-parse --show-prefix)"
+          base="${base%/}"
+
+          # A path relative to the working directory, made relative to the repository's root.
+          join() {
+            if [[ "$1" == "." ]]; then
+              echo "${base:-.}"
+            else
+              echo "${base:+$base/}$1"
+            fi
+          }
+          valid() {
+            [[ "$1" =~ ^[A-Za-z0-9._/-]+$ && ! "$1" =~ (^|/)\.\.(/|$) ]]
+          }
+
+          # The modules, relative to the working directory: those go.work uses, or every tracked
+          # go.mod outside the directories the go command skips.
+          modules=()
+          workspace=false
+          if [[ -f go.work ]]; then
+            workspace=true
+            while IFS= read -r module; do
+              module="${module#./}"
+              module="${module%/}"
+              [[ -z "$module" ]] && module="."
+              valid "$module" && [[ "$module" != /* ]] \
+                || fail "go.work uses $module, which isn't a relative path of letters, digits and . _ / - inside $where."
+              [[ -f "$module/go.mod" ]] || fail "go.work uses $module, which holds no go.mod."
+              modules+=("$module")
+            done < <(awk '
+              { sub(/\/\/.*/, "") }
+              block && /\)/ { block = 0; next }
+              block { gsub(/[[:space:]"`]/, ""); if ($0 != "") print; next }
+              /^[[:space:]]*use[[:space:]]*\(/ { block = 1; next }
+              /^[[:space:]]*use[[:space:]]+/ {
+                sub(/^[[:space:]]*use[[:space:]]+/, ""); gsub(/[[:space:]"`]/, "")
+                if ($0 != "") print
+              }' go.work)
+            (( ${#modules[@]} > 0 )) || fail "go.work in $where uses no module."
+          else
+            while IFS= read -r -d '' file; do
+              [[ "${file##*/}" == go.mod ]] || continue
+              module="$(dirname -- "$file")"
+              skip=false
+              IFS=/ read -r -a parts <<< "$module"
+              for part in "${parts[@]}"; do
+                [[ "$part" == testdata || "$part" == vendor || "$part" == _* \
+                  || ( "$part" == .* && "$part" != . ) ]] && skip=true
+              done
+              [[ "$skip" == true ]] && continue
+              valid "$module" \
+                || fail "The module in $module has a path outside letters, digits and . _ / -, which this check doesn't support."
+              modules+=("$module")
+            done < <(git ls-files -z -- ':(glob)**/go.mod')
+          fi
+          if (( ${#modules[@]} == 0 )); then
+            echo "::notice::No Go module in $where. Nothing to check."
+            echo "check=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Task mode, where the working directory's Taskfile defines the task. Task reads the first
+          # of these names that exists.
+          taskfile=""
+          if [[ -n "$TASK" ]]; then
+            [[ "$TASK" =~ ^[A-Za-z0-9_.:-]+$ ]] \
+              || fail "The task input must be a task name of letters, digits and _ . : -."
+            for name in Taskfile.yml taskfile.yml Taskfile.yaml taskfile.yaml Taskfile.dist.yml \
+                taskfile.dist.yml Taskfile.dist.yaml taskfile.dist.yaml; do
+              if [[ -f "$name" ]]; then
+                taskfile="$name"
+                break
+              fi
+            done
+          fi
+          mode=go
+          if [[ -n "$taskfile" ]]; then
+            yq --version | grep -q mikefarah \
+              || fail "This check reads the Taskfile with mikefarah's yq, which the runner doesn't have."
+            defined="$(yq '.tasks | has(strenv(TASK))' "$taskfile")" \
+              || fail "$taskfile in $where isn't valid YAML."
+            if [[ "$defined" == true ]]; then
+              mode=task
+            else
+              echo "::notice::$taskfile in $where defines no $TASK task, so the plain Go checks run. Define one to make it the check."
+            fi
+          fi
+
+          # Whether a go.mod declares Task as a tool, in a tool line or a tool block.
+          has_task_tool() {
+            awk '
+              { sub(/\/\/.*/, "") }
+              block && /\)/ { block = 0; next }
+              block && $1 == "github.com/go-task/task/v3/cmd/task" { found = 1 }
+              /^[[:space:]]*tool[[:space:]]*\(/ { block = 1; next }
+              $1 == "tool" && $2 == "github.com/go-task/task/v3/cmd/task" { found = 1 }
+              END { exit !found }' "$1"
+          }
+
+          units='[]'
+          add() {
+            units="$(jq -c --arg name "$1" --arg directory "$2" --arg modules "$3" \
+              --arg workspace "$4" --arg version_file "$5" --arg task_tool "$6" \
+              '. + [{name: $name, directory: $directory, modules: $modules,
+                workspace: $workspace, "version-file": $version_file, "task-tool": $task_tool}]' \
+              <<< "$units")"
+          }
+          if [[ "$mode" == task ]]; then
+            # Go in the version of go.work, the working directory's go.mod, or else the first module's.
+            if [[ "$workspace" == true ]]; then
+              version_file=go.work
+            elif [[ -f go.mod ]]; then
+              version_file=go.mod
+            else
+              version_file="${modules[0]}/go.mod"
+              echo "::notice::$where holds no go.work or go.mod, so Task runs on the Go of ${modules[0]}/go.mod."
+            fi
+            task_tool=false
+            candidates=(go.mod)
+            [[ "$workspace" == true ]] && candidates+=("${modules[@]/%//go.mod}")
+            for file in "${candidates[@]}"; do
+              if [[ -f "$file" ]] && has_task_tool "$file"; then
+                task_tool=true
+                break
+              fi
+            done
+            # The modules, for their downloads, caches and coverage, not for checks.
+            add Task "${base:-.}" "${modules[*]}" "$workspace" "$(join "$version_file")" "$task_tool"
+          elif [[ "$workspace" == true ]]; then
+            add Go "${base:-.}" "${modules[*]}" true "$(join go.work)" false
+          else
+            for module in "${modules[@]}"; do
+              name=Go
+              [[ "$module" != "." ]] && name="Go ($module)"
+              add "$name" "$(join "$module")" "." false "$(join "$module")/go.mod" false
+            done
+          fi
+
+          {
+            echo "check=true"
+            echo "mode=$mode"
+            echo "matrix=$(jq -c '{include: .}' <<< "$units")"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$mode" == task ]]; then
+            echo "::notice::Checking $where with task $TASK of $taskfile."
+          elif [[ "$workspace" == true ]]; then
+            echo "::notice::Checking the workspace in $where, of ${#modules[@]} modules: ${modules[*]}."
+          elif (( ${#modules[@]} == 1 )); then
+            echo "::notice::Checking the module in $(join "${modules[0]}")."
+          else
+            echo "::notice::Checking ${#modules[@]} modules in $where: ${modules[*]}."
+          fi
+
+  check:
+    name: ${{ matrix.name }}
+    needs: project
+    if: needs.project.outputs.check == 'true'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 30
+    # github.ref is refs/pull/<number>/merge for a pull request and a unique
+    # refs/heads/gh-readonly-queue/<base>/pr-<number>-<sha> for each merge group entry, so the two
+    # never share a group, and only a pull request's own earlier run is cancelled.
+    concurrency:
+      group: go-check-${{ github.ref }}-${{ inputs.working-directory }}-${{ matrix.directory }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # Check the repository out
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.project.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.directory }}
+    env:
+      MODE: ${{ needs.project.outputs.mode }}
+      MODULES: ${{ matrix.modules }}
+      DEFAULT_PUSH: >-
+        ${{ github.event_name == 'push'
+        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Caching is done by the steps below, which fall back to the default branch's caches; see
+      # the top. setup-go's own cache only restores an exact match.
+      - name: Set Up Go
+        id: go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: ${{ matrix.version-file }}
+          cache: false
+      - name: Prepare Caches
+        id: cache
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+          TASK_TOOL: ${{ matrix.task-tool }}
+          GO_VERSION: ${{ steps.go.outputs.go-version }}
+          DIRECTORY: ${{ matrix.directory }}
+        run: |
+          sums=()
+          for module in $MODULES; do
+            [[ -f "$module/go.sum" ]] && sums+=("$module/go.sum")
+          done
+          [[ "$WORKSPACE" == true && -f go.work.sum ]] && sums+=(go.work.sum)
+          hash="$(cat -- "${sums[@]}" /dev/null | sha256sum | cut -c1-16)"
+          slug="${DIRECTORY//[^A-Za-z0-9_-]/-}"
+          # The tools this job installs before the repository's code runs.
+          tools=(gocover-cobertura@"$GOCOVER_COBERTURA_VERSION")
+          [[ "$MODE" == task && "$TASK_TOOL" != true ]] && tools+=(task@"$TASK_VERSION")
+          tools_key="$(echo "${tools[*]}" | sha256sum | cut -c1-16)"
+          os="${RUNNER_OS}-${RUNNER_ARCH}"
+          {
+            echo "modules-key=go-mod-$os-$hash"
+            echo "modules-prefix=go-mod-$os-"
+            echo "build-key=go-build-$os-go$GO_VERSION-$slug-$GITHUB_SHA"
+            echo "build-prefix=go-build-$os-go$GO_VERSION-$slug-"
+            echo "tools-key=go-tools-$os-$tools_key"
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+            echo "tools=$RUNNER_TEMP/go-tools"
+          } >> "$GITHUB_OUTPUT"
+          echo "$RUNNER_TEMP/go-tools" >> "$GITHUB_PATH"
+      - name: Restore Module Cache
+        id: modules
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gomodcache }}
+          key: ${{ steps.cache.outputs.modules-key }}
+          restore-keys: ${{ env.DEFAULT_PUSH != 'true' && steps.cache.outputs.modules-prefix || '' }}
+      - name: Restore Build Cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gocache }}
+          key: ${{ steps.cache.outputs.build-key }}
+          restore-keys: ${{ steps.cache.outputs.build-prefix }}
+      - name: Restore Tools
+        id: tools
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.tools }}
+          key: ${{ steps.cache.outputs.tools-key }}
+      # Downloads only; nothing from the repository runs.
+      - name: Download Modules
+        run: |
+          for module in $MODULES; do
+            echo "::group::go mod download in $module"
+            (cd "$module" && go mod download) || status=1
+            echo "::endgroup::"
+          done
+          exit "${status:-0}"
+      - name: Save Module Cache
+        if: steps.modules.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gomodcache }}
+          key: ${{ steps.cache.outputs.modules-key }}
+      - name: Install Tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        env:
+          GOBIN: ${{ steps.cache.outputs.tools }}
+          GOTOOLCHAIN: auto
+          TASK_TOOL: ${{ matrix.task-tool }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          go install "github.com/boumenot/gocover-cobertura@$GOCOVER_COBERTURA_VERSION"
+          if [[ "$MODE" == task && "$TASK_TOOL" != true ]]; then
+            go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
+          fi
+      - name: Save Tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.tools }}
+          key: ${{ steps.cache.outputs.tools-key }}
+      - name: Run Task
+        if: env.MODE == 'task'
+        env:
+          TASK: ${{ inputs.task }}
+          TASK_TOOL: ${{ matrix.task-tool }}
+        run: |
+          if [[ "$TASK_TOOL" == true ]]; then
+            task=(go tool task)
+          else
+            task=(task)
+            echo "::notice::Task $TASK_VERSION runs, because no go.mod declares it as a tool. Add it with go get -tool github.com/go-task/task/v3/cmd/task, so the check runs the Task you develop with."
+          fi
+          "${task[@]}" --output group --output-group-begin '::group::task {{.TASK}}' \
+            --output-group-end '::endgroup::' "$TASK"
+      - name: Run Checks
+        if: env.MODE == 'go'
+        env:
+          CHECKS: ${{ inputs.checks }}
+          DIRECTORY: ${{ matrix.directory }}
+        run: |
+          read -r -a names <<< "${CHECKS//,/ }"
+          for name in "${names[@]}"; do
+            case "$name" in
+              verify | tidy | format | vet | build | test) ;;
+              *)
+                echo "::error::$name isn't a check. The checks are verify, tidy, format, vet, build and test."
+                exit 1
+                ;;
+            esac
+          done
+          version="$(go env GOVERSION)"
+          minor="${version#go1.}"
+          minor="${minor%%[.a-z]*}"
+          mkdir -p "$RUNNER_TEMP/coverage"
+          failed=0
+          index=0
+          {
+            echo "### Go Checks"
+            echo
+            echo "| Check | Module | Result |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for module in $MODULES; do
+            shown="$DIRECTORY"
+            [[ "$module" != "." ]] && shown="${DIRECTORY%/}/$module"
+            shown="${shown#./}"
+            for name in "${names[@]}"; do
+              if [[ "$name" == tidy ]] && (( minor < 23 )); then
+                echo "| $name | \`$shown\` | skipped: needs Go 1.23 |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::notice::go mod tidy -diff needs Go 1.23 or later, and $shown runs $version, so its tidiness isn't checked."
+                continue
+              fi
+              status=0
+              echo "::group::$name in $shown"
+              case "$name" in
+                verify) (cd "$module" && go mod verify) || status=$? ;;
+                tidy) (cd "$module" && go mod tidy -diff) || status=$? ;;
+                format)
+                  # The Go files of the module's packages, test files and files of other build
+                  # constraints included, but not testdata or nested modules. The template is
+                  # go list's, not the shell's.
+                  # shellcheck disable=SC2016
+                  unformatted="$(cd "$module" && go list -f '{{$d := .Dir}}{{range .GoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{range .CgoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{range .TestGoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}{{range .IgnoredGoFiles}}{{$d}}/{{.}}{{"\n"}}{{end}}' ./... \
+                    | sort -u | xargs -r gofmt -l)" || status=$?
+                  if [[ -n "$unformatted" ]]; then
+                    status=1
+                    echo "These files aren't formatted with gofmt:"
+                    echo "$unformatted"
+                  fi
+                  ;;
+                vet) (cd "$module" && go vet ./...) || status=$? ;;
+                build) (cd "$module" && go build ./...) || status=$? ;;
+                test)
+                  index=$((index + 1))
+                  (cd "$module" && go test -race -covermode=atomic \
+                    -coverprofile="$RUNNER_TEMP/coverage/$index.out" ./...) || status=$?
+                  ;;
+              esac
+              echo "::endgroup::"
+              if (( status == 0 )); then
+                echo "| $name | \`$shown\` | passed |" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "| $name | \`$shown\` | **failed** |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::The $name check failed in $shown. See its output above."
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
+      - name: Check for Changed Files
+        if: ${{ !cancelled() }}
+        run: |
+          changed="$(git status --porcelain --untracked-files=no -- .)"
+          if [[ -n "$changed" ]]; then
+            echo "::error::The checks changed tracked files. Commit the result, or stop them from writing to them."
+            echo "$changed"
+            exit 1
+          fi
+      # Only after everything passed: a failed test run leaves a partial profile. A symlink is
+      # refused: the artifact would carry whatever it points to on the runner. The profile names
+      # files by import path; the Cobertura file names are made relative to the repository's root,
+      # through the directories go list reports for those packages.
+      - name: Convert Coverage Report
+        id: coverage
+        env:
+          COVERAGE_FILE: ${{ inputs.coverage-file }}
+          DIRECTORY: ${{ matrix.directory }}
+        run: |
+          out="$RUNNER_TEMP/coverage-report"
+          mkdir -p "$out"
+          if [[ "$MODE" == task ]]; then
+            if [[ ! -f "$COVERAGE_FILE" || -L "$COVERAGE_FILE" ]]; then
+              echo "::notice::The task wrote no coverage profile to $COVERAGE_FILE, so there is none to hand on."
+              exit 0
+            fi
+            head -n 1 -- "$COVERAGE_FILE" | grep -q '^mode: ' || {
+              echo "::error::$COVERAGE_FILE isn't a Go coverage profile."
+              exit 1
+            }
+            cp -- "$COVERAGE_FILE" "$out/deepsource.report"
+          else
+            shopt -s nullglob
+            profiles=("$RUNNER_TEMP"/coverage/*.out)
+            (( ${#profiles[@]} > 0 )) || exit 0
+            {
+              head -n 1 -- "${profiles[0]}"
+              for profile in "${profiles[@]}"; do
+                tail -n +2 -- "$profile"
+              done
+            } > "$out/deepsource.report"
+          fi
+          if [[ "$(wc -l < "$out/deepsource.report")" -le 1 ]]; then
+            echo "::notice::The coverage profile covers no statements, so there is none to hand on."
+            exit 0
+          fi
+          # Each package's directory relative to the repository's root.
+          map="$RUNNER_TEMP/coverage-packages"
+          : > "$map"
+          for module in $MODULES; do
+            (cd "$module" && go list -e -f '{{.ImportPath}} {{.Dir}}' ./... 2> /dev/null) >> "$map" || true
+          done
+          # A failed conversion still hands on the profile, for DeepSource.
+          if ! gocover-cobertura -ignore-gen-files < "$out/deepsource.report" \
+              > "$RUNNER_TEMP/cobertura.raw.xml"; then
+            echo "::warning::gocover-cobertura couldn't convert the coverage profile, so only DeepSource gets it."
+          else
+            awk -v workspace="$GITHUB_WORKSPACE" '
+              NR == FNR {
+                dir = $2
+                if (index(dir, workspace "/") == 1) dir = substr(dir, length(workspace) + 2)
+                else if (dir == workspace) dir = "."
+                packages[$1] = dir
+                next
+              }
+              /<sources>/ { print; print "    <source>" workspace "</source>"; skip = 1; next }
+              skip && /<\/sources>/ { print; skip = 0; next }
+              skip { next }
+              /<package name="/ {
+                match($0, /name="[^"]*"/)
+                package = substr($0, RSTART + 6, RLENGTH - 7)
+              }
+              /filename="/ && (package in packages) && packages[package] != "." {
+                sub(/filename="/, "filename=\"" packages[package] "/")
+              }
+              { print }' "$map" "$RUNNER_TEMP/cobertura.raw.xml" > "$out/cobertura.xml"
+          fi
+          slug="${DIRECTORY#./}"
+          slug="${slug%/}"
+          [[ "$slug" == "." ]] && slug=""
+          slug="${slug//[^A-Za-z0-9_-]/-}"
+          echo "artifact=coverage.go${slug:+.$slug}" >> "$GITHUB_OUTPUT"
+      - name: Upload Coverage Report
+        if: steps.coverage.outputs.artifact != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.coverage.outputs.artifact }}
+          path: |
+            ${{ runner.temp }}/coverage-report/deepsource.report
+            ${{ runner.temp }}/coverage-report/cobertura.xml
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+      # Only on pushes to the default branch; see the top. Also after failed checks: the cache is
+      # as valid then.
+      - name: Save Build Cache
+        if: ${{ !cancelled() && env.DEFAULT_PUSH == 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gocache }}
+          key: ${{ steps.cache.outputs.build-key }}
+
+  lint:
+    name: Lint ${{ matrix.name }}
+    needs: project
+    if: needs.project.outputs.check == 'true' && needs.project.outputs.mode == 'go' && inputs.lint
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 20
+    concurrency:
+      group: go-lint-${{ github.ref }}-${{ inputs.working-directory }}-${{ matrix.directory }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # Check the repository out
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.project.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.directory }}
+    env:
+      MODULES: ${{ matrix.modules }}
+      DEFAULT_PUSH: >-
+        ${{ github.event_name == 'push'
+        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set Up Go
+        id: go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: ${{ matrix.version-file }}
+          cache: false
+      # The same module and build caches as the check job, restored only: that job saves them. The
+      # build cache's key is its prefix, which never matches exactly, so the newest one is restored.
+      - name: Prepare Caches
+        id: cache
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+          GO_VERSION: ${{ steps.go.outputs.go-version }}
+          DIRECTORY: ${{ matrix.directory }}
+        run: |
+          sums=()
+          for module in $MODULES; do
+            [[ -f "$module/go.sum" ]] && sums+=("$module/go.sum")
+          done
+          [[ "$WORKSPACE" == true && -f go.work.sum ]] && sums+=(go.work.sum)
+          hash="$(cat -- "${sums[@]}" /dev/null | sha256sum | cut -c1-16)"
+          slug="${DIRECTORY//[^A-Za-z0-9_-]/-}"
+          os="${RUNNER_OS}-${RUNNER_ARCH}"
+          tools_key="$(echo "golangci-lint@$GOLANGCI_LINT_VERSION" | sha256sum | cut -c1-16)"
+          {
+            echo "modules-key=go-mod-$os-$hash"
+            echo "modules-prefix=go-mod-$os-"
+            echo "build-prefix=go-build-$os-go$GO_VERSION-$slug-"
+            echo "lint-key=golangci-lint-$os-$GOLANGCI_LINT_VERSION-$slug-$GITHUB_SHA"
+            echo "lint-prefix=golangci-lint-$os-$GOLANGCI_LINT_VERSION-$slug-"
+            echo "tools-key=go-tools-$os-$tools_key"
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+            echo "tools=$RUNNER_TEMP/go-tools"
+            echo "lint-cache=$RUNNER_TEMP/golangci-lint-cache"
+          } >> "$GITHUB_OUTPUT"
+          echo "$RUNNER_TEMP/go-tools" >> "$GITHUB_PATH"
+          echo "GOLANGCI_LINT_CACHE=$RUNNER_TEMP/golangci-lint-cache" >> "$GITHUB_ENV"
+      - name: Restore Module Cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gomodcache }}
+          key: ${{ steps.cache.outputs.modules-key }}
+          restore-keys: ${{ steps.cache.outputs.modules-prefix }}
+      - name: Restore Build Cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gocache }}
+          key: ${{ steps.cache.outputs.build-prefix }}
+          restore-keys: ${{ steps.cache.outputs.build-prefix }}
+      - name: Restore Lint Cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.lint-cache }}
+          key: ${{ steps.cache.outputs.lint-key }}
+          restore-keys: ${{ steps.cache.outputs.lint-prefix }}
+      - name: Restore Tools
+        id: tools
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.tools }}
+          key: ${{ steps.cache.outputs.tools-key }}
+      # golangci-lint from the module proxy, verified by the checksum database, rather than the
+      # release binary golangci-lint-action downloads without a checksum. It's built with the Go it
+      # asks for, through GOTOOLCHAIN=auto, which is at least the Go of the code it lints.
+      - name: Install golangci-lint
+        if: steps.tools.outputs.cache-hit != 'true'
+        env:
+          GOBIN: ${{ steps.cache.outputs.tools }}
+          GOTOOLCHAIN: auto
+        working-directory: ${{ runner.temp }}
+        run: go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$GOLANGCI_LINT_VERSION"
+      - name: Save Tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.tools }}
+          key: ${{ steps.cache.outputs.tools-key }}
+      # golangci-lint finds the repository's config in the module's directory or above it. The
+      # path prefix makes the reported paths relative to the repository's root, for the annotations.
+      - name: Run golangci-lint
+        env:
+          DIRECTORY: ${{ matrix.directory }}
+        run: |
+          failed=0
+          {
+            echo "### golangci-lint $GOLANGCI_LINT_VERSION"
+            echo
+            echo "| Module | Result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for module in $MODULES; do
+            shown="$DIRECTORY"
+            [[ "$module" != "." ]] && shown="${DIRECTORY%/}/$module"
+            shown="${shown#./}"
+            prefix="$shown"
+            [[ "$prefix" == "." ]] && prefix=""
+            status=0
+            echo "::group::golangci-lint in $shown"
+            (cd "$module" && golangci-lint run --path-prefix="$prefix" ./...) || status=$?
+            echo "::endgroup::"
+            if (( status == 0 )); then
+              echo "| \`$shown\` | passed |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| \`$shown\` | **failed** (exit code $status) |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::golangci-lint failed in $shown. See its output above."
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Save Lint Cache
+        if: ${{ !cancelled() && env.DEFAULT_PUSH == 'true' }}
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.lint-cache }}
+          key: ${{ steps.cache.outputs.lint-key }}
