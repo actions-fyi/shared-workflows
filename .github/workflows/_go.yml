@@ -437,17 +437,24 @@ jobs:
         with:
           path: ${{ steps.cache.outputs.tools }}
           key: ${{ steps.cache.outputs.tools-key }}
-      # Downloads only; nothing from the repository runs.
+      # Downloads only; nothing from the repository runs. Modules without dependencies download
+      # nothing, and leave no module cache to save.
       - name: Download Modules
+        id: download
+        env:
+          GOMODCACHE_DIR: ${{ steps.cache.outputs.gomodcache }}
         run: |
           for module in $MODULES; do
             echo "::group::go mod download in $module"
             (cd "$module" && go mod download) || status=1
             echo "::endgroup::"
           done
+          if [[ -d "$GOMODCACHE_DIR" && -n "$(ls -A -- "$GOMODCACHE_DIR")" ]]; then
+            echo "downloaded=true" >> "$GITHUB_OUTPUT"
+          fi
           exit "${status:-0}"
       - name: Save Module Cache
-        if: steps.modules.outputs.cache-hit != 'true'
+        if: steps.modules.outputs.cache-hit != 'true' && steps.download.outputs.downloaded == 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: ${{ steps.cache.outputs.gomodcache }}
@@ -617,7 +624,7 @@ jobs:
             echo "::warning::gocover-cobertura couldn't convert the coverage profile, so only DeepSource gets it."
           else
             awk -v workspace="$GITHUB_WORKSPACE" '
-              NR == FNR {
+              FILENAME == ARGV[1] {
                 dir = $2
                 if (index(dir, workspace "/") == 1) dir = substr(dir, length(workspace) + 2)
                 else if (dir == workspace) dir = "."
