@@ -10,7 +10,7 @@ name: Report Coverage
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #
 # It reports the coverage of that run where the repository's custom property coverage-providers, a
-# multi select, names a provider. Without the property, nothing below the find job runs.
+# multi select, names a provider. Without the property, no job runs, the find job included.
 # - github: GitHub Code Quality, through the API that actions/upload-code-coverage calls. The
 #   action itself reads the commit and the pull request from a pull_request or push event, which
 #   this run isn't. Code Quality must be enabled in the repository.
@@ -93,8 +93,16 @@ jobs:
   # Decides what this run reports: for which providers, which artifacts, and on which pull request.
   find:
     name: Find Coverage Reports
+    # Without a known provider in coverage-providers nothing is reported, so the job doesn't start.
+    # contains matches an item of a multi select, or a substring of a plain string, which the step
+    # below then checks exactly. A property that names only unknown providers skips the job
+    # without the step's warning.
     if: >-
-      github.event.workflow_run.conclusion == 'success'
+      (
+        contains(github.event.repository.custom_properties['coverage-providers'], 'github')
+        || contains(github.event.repository.custom_properties['coverage-providers'], 'deepsource')
+      )
+      && github.event.workflow_run.conclusion == 'success'
       && github.event.workflow_run.head_repository.full_name == github.repository
       && (
         github.event.workflow_run.event == 'pull_request'

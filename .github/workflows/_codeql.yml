@@ -13,8 +13,9 @@ name: CodeQL
 # list fails at startup. zizmor's unpinned-uses audit covers the rest with a finer policy.
 #
 # In private and internal repositories, code scanning needs GitHub Code Security, so the analysis
-# is skipped there: the languages job says so and returns no matrix, and the analyze and upload
-# jobs skip. The results job still passes CodeQL Results, so the required check is satisfied.
+# is skipped there: the event payload says whether the repository is private, so the languages
+# job's condition skips it without starting a runner, and the analyze and upload jobs skip with it.
+# The results job says so and still passes CodeQL Results, so the required check is satisfied.
 #
 # The check to require is "CodeQL Results", from the Octo STS app. The results job posts it on
 # pull requests and merge groups once every language's upload is done, and each upload waits for
@@ -77,6 +78,8 @@ permissions: {}
 jobs:
   languages:
     name: Languages
+    # Not in a private or internal repository; see the top.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04-firewall
     permissions:
       contents: read # Read the repository's languages
@@ -97,11 +100,6 @@ jobs:
               'JavaScript': 'javascript-typescript', 'TypeScript': 'javascript-typescript',
               'Python': 'python', 'Ruby': 'ruby', 'Rust': 'rust', 'Swift': 'swift',
             };
-            if (context.payload.repository?.private) {
-              core.notice('Code scanning needs GitHub Code Security in a private or internal repository, so CodeQL is skipped.');
-              core.setOutput('matrix', '');
-              return;
-            }
             const supported = new Set(['actions', ...Object.values(codeql)]);
             // Languages whose code must be compiled. Java needs no build, but Kotlin does.
             const compiled = new Set(['c-cpp', 'go', 'swift']);
@@ -137,7 +135,6 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     needs: languages
-    if: needs.languages.outputs.matrix != ''
     runs-on: ${{ matrix.runner }}
     # A hung build otherwise holds its runner for six hours, the default.
     timeout-minutes: 60
@@ -185,7 +182,7 @@ jobs:
   upload:
     name: Upload (${{ matrix.language }})
     needs: [languages, analyze]
-    if: ${{ !cancelled() && needs.languages.result == 'success' && needs.languages.outputs.matrix != '' }}
+    if: ${{ !cancelled() && needs.languages.result == 'success' }}
     runs-on: ubuntu-24.04-firewall
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
@@ -223,17 +220,25 @@ jobs:
         id: check
         env:
           LANGUAGES: ${{ needs.languages.result }}
-          MATRIX: ${{ needs.languages.outputs.matrix }}
+          PRIVATE: ${{ github.event.repository.private }}
           ANALYZE: ${{ needs.analyze.result }}
           UPLOAD: ${{ needs.upload.result }}
         run: |
           errors=()
-          if [[ "$LANGUAGES" != success ]]; then
+          # In a private or internal repository CodeQL is skipped on purpose, with every job before
+          # this one.
+          skipped=false
+          [[ "$PRIVATE" == true ]] && skipped=true
+          if [[ "$skipped" == true ]]; then
+            echo "::notice::Code scanning needs GitHub Code Security in a private or internal repository, so CodeQL is skipped."
+            expected=skipped
+            [[ "$LANGUAGES" == skipped ]] || errors+=("The languages job ended with ${LANGUAGES:-no result}, expected skipped.")
+          elif [[ "$LANGUAGES" != success ]]; then
             errors+=("The languages job ended with ${LANGUAGES:-no result}.")
           else
-            # No matrix: CodeQL is skipped on purpose, and so are the analyze and upload jobs.
             expected=success
-            [[ -z "$MATRIX" ]] && expected=skipped
+          fi
+          if [[ -n "${expected:-}" ]]; then
             [[ "$ANALYZE" == "$expected" ]] || errors+=("Analyze ended with ${ANALYZE:-no result}, expected $expected.")
             [[ "$UPLOAD" == "$expected" ]] || errors+=("Upload ended with ${UPLOAD:-no result}, expected $expected.")
           fi
@@ -241,7 +246,7 @@ jobs:
             for error in "${errors[@]}"; do echo "::error::$error"; done
             echo "conclusion=failure" >> "$GITHUB_OUTPUT"
             { echo "summary<<EOF"; printf -- '- %s\n' "${errors[@]}"; echo "EOF"; } >> "$GITHUB_OUTPUT"
-          elif [[ -z "$MATRIX" ]]; then
+          elif [[ "$skipped" == true ]]; then
             echo "conclusion=success" >> "$GITHUB_OUTPUT"
             echo "summary=CodeQL is skipped in this repository." >> "$GITHUB_OUTPUT"
           else
