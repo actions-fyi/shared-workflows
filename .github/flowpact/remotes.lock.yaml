@@ -388,8 +388,8 @@ remotes:
       comment: {}
     outputs:
       - autofix_started
-  ciatlas/flowpact@v0.29.2:
-    sha: ba8da0230576ac246b387193588d5cdaef9361dc
+  ciatlas/flowpact@v0.29.3:
+    sha: 3d64145b1cfcca99c153ab148b0fc50467cd46df
     kind: action
     using: node24
     inputs:
