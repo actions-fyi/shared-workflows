@@ -20,7 +20,22 @@ jobs:
   coverage:
     name: Coverage
     # Not in a fork: the coverage providers are the org's, and a fork names none.
-    if: github.repository_owner == 'actions-fyi'
+    #
+    # Test is also test.yml here, the tests of _screen.yml, which upload no coverage. The run's
+    # referenced_workflows lists the reusable workflows it called, as owner/repo/path@sha, `$/`
+    # calls included, so a Test run that called neither _typescript.yml nor _go.yml is skipped.
+    # Test TypeScript is only ever the ruleset's check, so it isn't filtered. This only cuts
+    # noise: _coverage.yml still checks every artifact it is handed.
+    #
+    # A test run that didn't pass is skipped too: _coverage.yml reports only one that did.
+    if: >-
+      github.repository_owner == 'actions-fyi'
+      && github.event.workflow_run.conclusion == 'success'
+      && (
+        github.event.workflow_run.name != 'Test'
+        || contains(join(github.event.workflow_run.referenced_workflows.*.path, ' '), 'actions-fyi/shared-workflows/.github/workflows/_typescript.yml@')
+        || contains(join(github.event.workflow_run.referenced_workflows.*.path, ' '), 'actions-fyi/shared-workflows/.github/workflows/_go.yml@')
+      )
     cache-mode: none
     # The union of what the jobs of _coverage.yml declare; a called job can't get more.
     permissions:
