@@ -518,9 +518,7 @@ jobs:
               core.warning(`Couldn't list the workflow runs for ${head_sha}: ${error.message}`);
               return;
             }
-            // Check Metadata is the old name, which a caller that isn't renamed yet still runs under.
-            const names = ['Lint Metadata', 'Check Metadata'];
-            const failed = runs.filter((r) => names.includes(r.name) && r.conclusion === 'failure');
+            const failed = runs.filter((r) => r.name === 'Lint Metadata' && r.conclusion === 'failure');
             if (failed.length === 0) {
               core.notice(`No failed Lint Metadata run for ${head_sha}, so nothing is re-run.`);
               return;
