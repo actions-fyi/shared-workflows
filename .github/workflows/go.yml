@@ -27,6 +27,7 @@ jobs:
     # What the jobs of _go.yml declare; a called job can't get more.
     permissions:
       contents: read # List the modules, and check the repository out
+      pull-requests: read # Read the pull request's title for its API level
     uses: $/.github/workflows/_go.yml
 
   fixture:
@@ -34,6 +35,7 @@ jobs:
     # What the jobs of _go.yml declare; a called job can't get more.
     permissions:
       contents: read # List the modules, and check the repository out
+      pull-requests: read # Read the pull request's title for its API level
     uses: $/.github/workflows/_go.yml
     with:
       working-directory: .github/fixtures/go
@@ -43,6 +45,7 @@ jobs:
     # What the jobs of _go.yml declare; a called job can't get more.
     permissions:
       contents: read # List the modules, and check the repository out
+      pull-requests: read # Read the pull request's title for its API level
     uses: $/.github/workflows/_go.yml
     with:
       working-directory: .github/fixtures/go-workspace
@@ -52,6 +55,7 @@ jobs:
     # What the jobs of _go.yml declare; a called job can't get more.
     permissions:
       contents: read # List the modules, and check the repository out
+      pull-requests: read # Read the pull request's title for its API level
     uses: $/.github/workflows/_go.yml
     with:
       working-directory: .github/fixtures/go-modules
@@ -61,6 +65,7 @@ jobs:
     # What the jobs of _go.yml declare; a called job can't get more.
     permissions:
       contents: read # List the modules, and check the repository out
+      pull-requests: read # Read the pull request's title for its API level
     uses: $/.github/workflows/_go.yml
     with:
       working-directory: .github/fixtures/go-task

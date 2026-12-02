@@ -101,9 +101,42 @@ name: Test
 # cobertura.xml, whose file names are relative to the repository's root. _coverage.yml reports it
 # from a run of its own, after this one; see there for the artifact's contract.
 #
+# API level, on pull requests only. The api job compares the exported API of each module of the
+# pull request's head with the one at its merge base with apidiff (golang.org/x/exp/apidiff), and
+# the api-level job fails when the title declares a lower level than the change has:
+# - An incompatible change, such as a removed or changed function, type or field, a method added
+#   to an interface, a removed package or a new module path, is major: the title needs ! after the
+#   type or scope.
+# - Only compatible changes, such as an added function, type, field, method or package, or a new
+#   module, are minor: the title needs one of the minor-types input's types, feat and refactor by
+#   default, or !.
+# - No change to the exported API asks for nothing: any title passes, since a change of behaviour,
+#   such as a new command-line flag, is a feature that no API shows.
+# Only packages another module can import are API: commands (package main), internal packages and
+# test files are left out. apidiff sees the code of one platform, the runner's, so declarations
+# only other platforms build, in files such as *_windows.go, aren't compared, and a module the pull
+# request removes isn't seen, since only the head's modules are compared. The merge base, not the
+# base branch's tip, is what the head is compared with, so changes on the base branch since the pull
+# request branched off don't count as the pull request's. A module that doesn't load in one of the
+# two versions, because it doesn't compile there or needs a newer Go, isn't compared, with a
+# warning: the check job reports a build failure of the pull request.
+#
+# Loading a module compiles its packages for their export data, cgo included, which runs the pull
+# request's code no more than the check job's build does, so the api job holds the same read-only
+# token. apidiff runs through a small program of this file's, apilevel, which skips what isn't API
+# and prints the level; it's built from APIDIFF_VERSION below, which the go command verifies against
+# the checksum database. The api-level job runs no code: it reads the api job's levels from
+# artifacts, and the title through the API, never from the event, so a re-run after a title edit
+# sees the new title. It hands its verdict on as the artifact title-level.<working directory>, which
+# _title-level.yml reads to fix the title: ! is added without an agent, and Claude picks the type
+# for a minor change. A re-run of the api-level job alone, as _title-level.yml and
+# _metadata-rerun.yml do after a title changed, checks the new title against the levels of the
+# first attempt.
+#
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
-#   contents: read  # project: list the modules; check, lint: check the repository out
+#   contents: read       # project: list the modules; check, lint, api: check the repository out
+#   pull-requests: read  # api-level: read the pull request's title
 on:
   workflow_call:
     inputs:
@@ -141,6 +174,13 @@ on:
         type: string
         required: false
         default: coverage.out
+      minor-types:
+        description: >-
+          The Conventional Commits types that declare a minor change, separated by spaces or commas.
+          ! after the type or scope declares a major change, and every other type a patch.
+        type: string
+        required: false
+        default: feat refactor
 
 permissions: {}
 
@@ -155,6 +195,10 @@ env:
   # Converts the coverage profile to Cobertura XML for GitHub Code Quality.
   # renovate: datasource=go depName=github.com/boumenot/gocover-cobertura
   GOCOVER_COBERTURA_VERSION: v1.5.0
+  # The apidiff the api job's apilevel is built with. golang.org/x/exp has no releases, so this is a
+  # pseudo-version of a commit.
+  # renovate: datasource=go depName=golang.org/x/exp
+  APIDIFF_VERSION: v0.0.0-20261201173642-769317750722
 
 defaults:
   run:
@@ -171,6 +215,8 @@ jobs:
       check: ${{ steps.project.outputs.check }}
       mode: ${{ steps.project.outputs.mode }}
       matrix: ${{ steps.project.outputs.matrix }}
+      # The working directory in artifact names, which keeps several calls in one run apart.
+      slug: ${{ steps.project.outputs.slug }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7.0.1
@@ -196,6 +242,8 @@ jobs:
           # The working directory relative to the repository's root, for the matrix's paths.
           base="$(git rev-parse --show-prefix)"
           base="${base%/}"
+          slug="${base//[^A-Za-z0-9_-]/-}"
+          echo "slug=${slug:-root}" >> "$GITHUB_OUTPUT"
 
           # A path relative to the working directory, made relative to the repository's root.
           join() {
@@ -805,3 +853,417 @@ jobs:
         with:
           path: ${{ steps.cache.outputs.lint-cache }}
           key: ${{ steps.cache.outputs.lint-key }}
+
+  # How the pull request changes the exported API of each module; see API level at the top. A
+  # module that can't be compared counts as unchanged, so only a failure to find or check out the
+  # two versions fails this job.
+  api:
+    name: API ${{ matrix.name }}
+    needs: project
+    if: github.event_name == 'pull_request' && needs.project.outputs.check == 'true'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 20
+    concurrency:
+      group: go-api-${{ github.ref }}-${{ inputs.working-directory }}-${{ matrix.directory }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # Find the merge base, and check out the pull request and the merge base
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.project.outputs.matrix) }}
+    env:
+      MODULES: ${{ matrix.modules }}
+      DIRECTORY: ${{ matrix.directory }}
+    steps:
+      # pull_request.base.sha is the base branch's tip when the event fired, not where the pull
+      # request branched off: API added to the base branch since would count as removed.
+      - name: Find Merge Base
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq .merge_base_commit.sha)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The merge base of $HEAD_SHA and $BASE_SHA couldn't be found."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Checkout Pull Request
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+      - name: Checkout Merge Base
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base
+          persist-credentials: false
+      - name: Set Up Go
+        id: go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: head/${{ matrix.version-file }}
+          cache: false
+      # apilevel's source is written first, so its cache key covers it. The module and build caches
+      # are the check job's, restored only.
+      - name: Prepare apilevel
+        id: cache
+        env:
+          WORKSPACE: ${{ matrix.workspace }}
+          GO_VERSION: ${{ steps.go.outputs.go-version }}
+        run: |
+          src="$RUNNER_TEMP/apilevel-src"
+          mkdir -p "$src"
+          cat > "$src/main.go" <<'EOF'
+          // apilevel prints, as JSON, how the exported API of the Go module in NEW changed from the
+          // one in OLD: the level of the change, none, compatible or incompatible, and apidiff's
+          // messages. Only packages another module can import are API: commands (package main),
+          // internal packages and test files are left out.
+          package main
+
+          import (
+          	"encoding/json"
+          	"errors"
+          	"fmt"
+          	"os"
+          	"path/filepath"
+          	"strings"
+
+          	"golang.org/x/exp/apidiff"
+          	"golang.org/x/mod/modfile"
+          	"golang.org/x/tools/go/packages"
+          )
+
+          type result struct {
+          	Level        string   `json:"level"`
+          	Incompatible []string `json:"incompatible"`
+          	Compatible   []string `json:"compatible"`
+          }
+
+          func main() {
+          	if len(os.Args) != 3 {
+          		fmt.Fprintln(os.Stderr, "usage: apilevel OLD NEW")
+          		os.Exit(2)
+          	}
+          	oldModule, err := load(os.Args[1])
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "loading %s: %v\n", os.Args[1], err)
+          		os.Exit(1)
+          	}
+          	newModule, err := load(os.Args[2])
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "loading %s: %v\n", os.Args[2], err)
+          		os.Exit(1)
+          	}
+          	r := result{Level: "none", Incompatible: []string{}, Compatible: []string{}}
+          	// A new module path is a new major version: every importer has to change its imports.
+          	if oldModule.Path != newModule.Path {
+          		r.Incompatible = append(r.Incompatible,
+          			fmt.Sprintf("module path: changed from %s to %s", oldModule.Path, newModule.Path))
+          	}
+          	for _, change := range apidiff.ModuleChanges(oldModule, newModule).Changes {
+          		if change.Compatible {
+          			r.Compatible = append(r.Compatible, change.Message)
+          		} else {
+          			r.Incompatible = append(r.Incompatible, change.Message)
+          		}
+          	}
+          	switch {
+          	case len(r.Incompatible) > 0:
+          		r.Level = "incompatible"
+          	case len(r.Compatible) > 0:
+          		r.Level = "compatible"
+          	}
+          	if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
+          		fmt.Fprintln(os.Stderr, err)
+          		os.Exit(1)
+          	}
+          }
+
+          // load type-checks the packages of the module in dir, from the go command's export data.
+          func load(dir string) (*apidiff.Module, error) {
+          	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+          	if err != nil {
+          		return nil, err
+          	}
+          	path := modfile.ModulePath(data)
+          	if path == "" {
+          		return nil, errors.New("go.mod declares no module path")
+          	}
+          	config := &packages.Config{Dir: dir, Mode: packages.NeedName | packages.NeedTypes}
+          	loaded, err := packages.Load(config, "./...")
+          	if err != nil {
+          		return nil, err
+          	}
+          	module := &apidiff.Module{Path: path}
+          	var errs []error
+          	for _, p := range loaded {
+          		for _, e := range p.Errors {
+          			errs = append(errs, e)
+          		}
+          		if p.Name == "main" || internal(strings.TrimPrefix(p.PkgPath, path)) {
+          			continue
+          		}
+          		module.Packages = append(module.Packages, p.Types)
+          	}
+          	return module, errors.Join(errs...)
+          }
+
+          // internal reports whether a package path relative to its module is an internal package.
+          func internal(path string) bool {
+          	path = strings.TrimPrefix(path, "/")
+          	return path == "internal" || strings.HasPrefix(path, "internal/") ||
+          		strings.HasSuffix(path, "/internal") || strings.Contains(path, "/internal/")
+          }
+          EOF
+          sums=()
+          for module in $MODULES; do
+            [[ -f "head/$DIRECTORY/$module/go.sum" ]] && sums+=("head/$DIRECTORY/$module/go.sum")
+          done
+          [[ "$WORKSPACE" == true && -f "head/$DIRECTORY/go.work.sum" ]] && sums+=("head/$DIRECTORY/go.work.sum")
+          hash="$(cat -- "${sums[@]}" /dev/null | sha256sum | cut -c1-16)"
+          slug="${DIRECTORY//[^A-Za-z0-9_-]/-}"
+          os="${RUNNER_OS}-${RUNNER_ARCH}"
+          tool_key="$( (echo "$APIDIFF_VERSION"; cat "$src/main.go") | sha256sum | cut -c1-16)"
+          {
+            echo "modules-key=go-mod-$os-$hash"
+            echo "modules-prefix=go-mod-$os-"
+            echo "build-prefix=go-build-$os-go$GO_VERSION-$slug-"
+            echo "tools-key=go-apilevel-$os-$tool_key"
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+            echo "tools=$RUNNER_TEMP/go-tools"
+            echo "slug=$slug"
+          } >> "$GITHUB_OUTPUT"
+          echo "$RUNNER_TEMP/go-tools" >> "$GITHUB_PATH"
+      - name: Restore Module Cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gomodcache }}
+          key: ${{ steps.cache.outputs.modules-key }}
+          restore-keys: ${{ steps.cache.outputs.modules-prefix }}
+      - name: Restore Build Cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.gocache }}
+          key: ${{ steps.cache.outputs.build-prefix }}
+          restore-keys: ${{ steps.cache.outputs.build-prefix }}
+      - name: Restore apilevel
+        id: tools
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.tools }}
+          key: ${{ steps.cache.outputs.tools-key }}
+      # golang.org/x/exp needs a newer Go than many repositories, which GOTOOLCHAIN=auto fetches as
+      # a module; go get and go mod tidy verify every module against the checksum database.
+      - name: Build apilevel
+        if: steps.tools.outputs.cache-hit != 'true'
+        env:
+          GOTOOLCHAIN: auto
+          OUT: ${{ steps.cache.outputs.tools }}
+        working-directory: ${{ runner.temp }}/apilevel-src
+        run: |
+          go mod init apilevel
+          go get "golang.org/x/exp@$APIDIFF_VERSION"
+          go mod tidy
+          go build -o "$OUT/apilevel" .
+      - name: Save apilevel
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ steps.cache.outputs.tools }}
+          key: ${{ steps.cache.outputs.tools-key }}
+      # apilevel loads the modules with the repository's Go, which setup-go pins with
+      # GOTOOLCHAIN=local. A module the merge base doesn't have is new: all of its API is added.
+      - name: Compare APIs
+        run: |
+          out="$RUNNER_TEMP/go-api"
+          mkdir -p "$out"
+          rank() {
+            case "$1" in
+              none) echo 0 ;;
+              compatible) echo 1 ;;
+              incompatible) echo 2 ;;
+            esac
+          }
+          level=none
+          : > "$out/report.md"
+          for module in $MODULES; do
+            path="$DIRECTORY"
+            [[ "$module" != "." ]] && path="${DIRECTORY%/}/$module"
+            new="$GITHUB_WORKSPACE/head/$path"
+            old="$GITHUB_WORKSPACE/base/$path"
+            if [[ ! -f "$old/go.mod" ]]; then
+              result='{"level":"compatible","incompatible":[],"compatible":["module: added"]}'
+            elif ! result="$(apilevel "$old" "$new" 2> "$RUNNER_TEMP/apilevel.err")"; then
+              echo "::warning::The API of $path isn't compared, so it counts as unchanged: it doesn't load at the merge base or in the pull request. See the job summary."
+              {
+                echo "#### \`$path\`: not compared"
+                echo
+                echo '~~~'
+                head -c 4000 "$RUNNER_TEMP/apilevel.err"
+                echo
+                echo '~~~'
+                echo
+              } >> "$out/report.md"
+              continue
+            fi
+            module_level="$(jq -r '.level' <<< "$result")"
+            if [[ -z "$(rank "$module_level")" ]]; then
+              echo "::error::apilevel returned no level for $path."
+              exit 1
+            fi
+            (( $(rank "$module_level") > $(rank "$level") )) && level="$module_level"
+            {
+              echo "#### \`$path\`: $module_level"
+              echo
+              if [[ "$module_level" != none ]]; then
+                echo '~~~'
+                jq -r '(.incompatible[] | "incompatible: \(.)"), (.compatible[] | "compatible: \(.)")' <<< "$result"
+                echo '~~~'
+                echo
+              fi
+            } >> "$out/report.md"
+          done
+          echo "$level" > "$out/level"
+          {
+            echo "### Go API changes: $level"
+            echo
+            cat "$out/report.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::The exported Go API of $DIRECTORY: $level"
+      - name: Upload API Level
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: go-api.${{ needs.project.outputs.slug }}.${{ steps.cache.outputs.slug }}
+          path: |
+            ${{ runner.temp }}/go-api/level
+            ${{ runner.temp }}/go-api/report.md
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # Compares the title with the api job's levels; see API level at the top. Runs no code from the
+  # repository and checks nothing out.
+  api-level:
+    name: API Level
+    needs: [project, api]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+      && needs.project.outputs.check == 'true' && needs.api.result == 'success' }}
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    concurrency:
+      group: go-api-level-${{ github.ref }}-${{ inputs.working-directory }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      pull-requests: read # Read the pull request's title
+    steps:
+      - name: Download API Levels
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: go-api.${{ needs.project.outputs.slug }}.*
+          path: ${{ runner.temp }}/go-api
+      # The title is read through the API: a re-run after a title edit keeps the event of the first
+      # attempt, whose title is the old one.
+      - name: Check Title Level
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MINOR_TYPES: ${{ inputs.minor-types }}
+        run: |
+          shopt -s nullglob
+          rank() {
+            case "$1" in
+              patch) echo 0 ;;
+              minor) echo 1 ;;
+              major) echo 2 ;;
+            esac
+          }
+          read -r -a minor_types <<< "${MINOR_TYPES//,/ }"
+          for type in "${minor_types[@]}"; do
+            if [[ ! "$type" =~ ^[a-z]+$ ]]; then
+              echo "::error::The minor-types input must hold Conventional Commits types of lowercase letters."
+              exit 1
+            fi
+          done
+
+          files=("$RUNNER_TEMP"/go-api/*/level)
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::The api job handed on no API level."
+            exit 1
+          fi
+          required=patch
+          for file in "${files[@]}"; do
+            case "$(< "$file")" in
+              none) ;;
+              compatible) [[ "$required" == patch ]] && required=minor ;;
+              incompatible) required=major ;;
+              *)
+                echo "::error::$file holds no API level."
+                exit 1
+                ;;
+            esac
+          done
+
+          title="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .title)"
+          type=""
+          declared=patch
+          if [[ "$title" =~ ^([a-z]+)(\([^\)]+\))?(!)?:\ [^[:space:]] ]]; then
+            type="${BASH_REMATCH[1]}"
+            if [[ -n "${BASH_REMATCH[3]}" ]]; then
+              declared=major
+            elif [[ " ${minor_types[*]} " == *" $type "* ]]; then
+              declared=minor
+            fi
+          fi
+
+          # The verdict _title-level.yml reads to fix the title.
+          verdict="$RUNNER_TEMP/title-level"
+          mkdir -p "$verdict"
+          jq -n --arg required "$required" --arg declared "$declared" \
+            --args '{required: $required, declared: $declared, "minor-types": $ARGS.positional}' \
+            "${minor_types[@]}" > "$verdict/verdict.json"
+
+          {
+            echo "### Title Level"
+            echo
+            echo "| Required by the API | Declared by the title |"
+            echo "| --- | --- |"
+            echo "| $required | $declared |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          message=""
+          if (( $(rank "$declared") < $(rank "$required") )); then
+            # Not a ${type:-...} default: bash reads a quote in it as the start of a string.
+            shown="$type"
+            [[ -z "$shown" ]] && shown="not a Conventional Commits title"
+            if [[ "$required" == major ]]; then
+              message="This pull request changes the exported Go API incompatibly, a major change, but its title ($shown) declares a $declared change. Add ! after the type or scope, or keep the API compatible. See the job summary of the API jobs for the changes."
+            else
+              message="This pull request adds to the exported Go API, a minor change, but its title ($shown) declares a patch. Use one of the types $(IFS=,; echo "${minor_types[*]}" | sed 's/,/, /g'), or ! for a major change. See the job summary of the API jobs for the changes."
+            fi
+            message+=" Where the repository has the PR Metadata workflow, the title is fixed and this job re-run; otherwise, re-run it after editing the title."
+          fi
+          echo "message=$message" >> "$GITHUB_OUTPUT"
+      - name: Upload Verdict
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: title-level.${{ needs.project.outputs.slug }}
+          path: ${{ runner.temp }}/title-level/verdict.json
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+      - name: Report Title Level
+        if: steps.check.outputs.message != ''
+        env:
+          MESSAGE: ${{ steps.check.outputs.message }}
+        run: |
+          echo "::error::$MESSAGE"
+          exit 1
