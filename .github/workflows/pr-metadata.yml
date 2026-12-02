@@ -10,9 +10,14 @@ name: PR Metadata
 # the title changed; see _metadata-rerun.yml. The labels job makes the type labels follow the
 # edited title; see _title-labels.yml. Each job runs only on its own workflows' runs, and the rerun
 # and labels jobs get no secrets.
+#
+# The Go check, Test Go from the org ruleset, or Test in this repository and in the template, fails
+# when a title declares a lower level than the pull request's change to the exported Go API has.
+# The level job raises such a title; see _title-level.yml. Several workflows are named Test, so it
+# acts only on runs that handed on a verdict of that check.
 on:
   workflow_run:
-    workflows: ["Lint Metadata", "Check Metadata", "Relay Title Edit"]
+    workflows: ["Lint Metadata", "Check Metadata", "Relay Title Edit", "Test Go", "Test"]
     types: [completed]
 
 permissions: {}
@@ -67,3 +72,25 @@ jobs:
       issues: write # Read the repository's labels; add and remove labels
       pull-requests: write # Read the pull request; label it
     uses: $/.github/workflows/_title-labels.yml
+
+  level:
+    name: Title Level
+    # Not in a fork: Claude and Prompt Guard need the org's secrets, which a fork doesn't get.
+    if: >-
+      github.repository_owner == 'actions-fyi'
+      && (github.event.workflow_run.name == 'Test Go'
+        || github.event.workflow_run.name == 'Test')
+    cache-mode: none
+    # The union of what the jobs of _title-level.yml declare; a called job can't get more.
+    permissions:
+      actions: write # Read the run's verdicts; re-run the API Level jobs
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      id-token: write # Log in to OpenBao for Prompt Guard
+      issues: write # Escalate a flag; read the repository's labels and label the pull request
+      pull-requests: write # Read the pull request; apply the title and labels
+    uses: $/.github/workflows/_title-level.yml
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      PROMPT_GUARD_CLIENT_ID: ${{ secrets.PROMPT_GUARD_CLIENT_ID }}
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
