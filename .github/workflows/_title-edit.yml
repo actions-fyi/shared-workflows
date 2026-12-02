@@ -11,8 +11,10 @@ name: Relay Title Edit
 # checks the title, runs only on the default activity types of pull_request, since rulesets ignore
 # event filters, so editing a title starts no run of it. The relay job runs when the title is what
 # changed, and does nothing else: its run's completion starts the PR Metadata listener, whose rerun
-# job calls _metadata-rerun.yml. That job holds the write token that re-runs Lint Metadata, and
-# reads from this run only its head and whether the relay job passed. _metadata-rerun.yml finds the
+# job calls _metadata-rerun.yml, and whose labels job calls _title-labels.yml, which makes the type
+# labels follow the new title. The rerun job holds the write token that re-runs Lint Metadata, and
+# reads from this run only its head and whether the relay job passed; the labels job reads only
+# its head. _metadata-rerun.yml finds the
 # relay job by its name, RELAY_JOB there, so the name must not change without it.
 #
 # Under pull_request, fork pull requests get no secrets and a read-only token, so this only relays.
