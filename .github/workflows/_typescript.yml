@@ -77,9 +77,27 @@ name: Test
 # the artifact's contract, which the checks of other languages follow too. Without the file,
 # nothing is handed on.
 #
+# API level, on pull requests, for a published library only: a package.json that isn't private and
+# names an entry other packages import (exports, types, typings or main), with a tsconfig.json next
+# to it. An application, such as a Worker or an action, has no API another package imports, so it
+# isn't compared. The api job compares the package's exported API at the pull request's head with
+# the one at its merge base, with semver-checks (SEMVER_CHECKS_VERSION below), and the api-level
+# job, which calls _api-level.yml, fails when the title declares a lower level than the change has:
+# ! for a breaking change, one of the minor-types input's types, feat and refactor by default, for
+# an addition. semver-checks parses the source with ts-morph: it runs nothing from the package and
+# installs none of its dependencies, so a type that comes from a dependency isn't compared, and a
+# tsconfig.json that extends one from a dependency doesn't load. It marks each break as proven or
+# heuristic; a proven one is major, and a heuristic one counts as minor, so a title that may break
+# callers never passes as a patch. A package that is new at the head, or newly published, adds its
+# whole API. One that doesn't load counts as unchanged, with a warning. The api job hands its level
+# on as the artifact api-level.typescript.<working directory>.package, and _api-level.yml its
+# verdict as title-level.typescript.<working directory>, which _title-level.yml reads to fix the
+# title; see there.
+#
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
-#   contents: read  # project: read package.json and the lockfile; check: check the package out
+#   contents: read       # project: read package.json and the lockfile; check, api: check out
+#   pull-requests: read  # api-level: read the pull request's title (_api-level.yml)
 on:
   workflow_call:
     inputs:
@@ -110,6 +128,13 @@ on:
         type: string
         required: false
         default: typescript
+      minor-types:
+        description: >-
+          The Conventional Commits types that declare a minor change, separated by spaces or commas.
+          ! after the type or scope declares a major change, and every other type a patch.
+        type: string
+        required: false
+        default: feat refactor
 
 permissions: {}
 
@@ -120,6 +145,9 @@ env:
   # The pnpm of a package that pins none in packageManager or devEngines.packageManager.
   # renovate: datasource=npm depName=pnpm
   PNPM_VERSION: 12.25.1
+  # Compares the exported API of a published library; see API level at the top.
+  # renovate: datasource=npm depName=semver-checks
+  SEMVER_CHECKS_VERSION: 0.17.1
 
 defaults:
   run:
@@ -141,6 +169,10 @@ jobs:
       pnpm-version: ${{ steps.project.outputs.pnpm-version }}
       node-version: ${{ steps.project.outputs.node-version }}
       node-version-file: ${{ steps.project.outputs.node-version-file }}
+      # true for a published library, whose API the api job compares.
+      api: ${{ steps.project.outputs.api }}
+      # The working directory in artifact names.
+      slug: ${{ steps.project.outputs.slug }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7.0.1
@@ -244,8 +276,21 @@ jobs:
             node_version="lts/*"
           fi
 
+          # A published library: other packages import it, so it has an API to compare.
+          api=false
+          if jq -e '(.private != true)
+              and ((.exports // .types // .typings // .main // null) != null)' package.json > /dev/null \
+              && [[ -f tsconfig.json ]]; then
+            api=true
+          fi
+          slug="$(git rev-parse --show-prefix)"
+          slug="${slug%/}"
+          slug="${slug//[^A-Za-z0-9_-]/-}"
+
           {
             echo "check=true"
+            echo "api=$api"
+            echo "slug=${slug:-root}"
             echo "manager=$manager"
             echo "install=$install"
             echo "lockfile=${lockfile:+$prefix$lockfile}"
@@ -441,3 +486,149 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           overwrite: true
+
+  # How the pull request changes the package's exported API; see API level at the top. A package
+  # that can't be compared counts as unchanged, so only a failure to find or check out the two
+  # versions, or to install semver-checks, fails this job.
+  api:
+    name: API Changes
+    needs: project
+    if: github.event_name == 'pull_request' && needs.project.outputs.api == 'true'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 15
+    concurrency:
+      group: typescript-api-${{ github.ref }}-${{ inputs.working-directory }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # Find the merge base, and check out the pull request and the merge base
+    env:
+      WORKING_DIRECTORY: ${{ inputs.working-directory }}
+    steps:
+      # pull_request.base.sha is the base branch's tip when the event fired, not where the pull
+      # request branched off: API added to the base branch since would count as removed.
+      - name: Find Merge Base
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq .merge_base_commit.sha)"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The merge base of $HEAD_SHA and $BASE_SHA couldn't be found."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Checkout Pull Request
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+      - name: Checkout Merge Base
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base
+          persist-credentials: false
+      # semver-checks' own Node.js, not the package's: it only parses the package.
+      - name: Set Up Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      # Outside the checkouts, without install scripts, and only once the registry signatures and
+      # provenance attestations of everything installed are verified.
+      - name: Install semver-checks
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir semver-checks
+          cd semver-checks
+          npm init -y > /dev/null
+          npm install --ignore-scripts --no-audit --no-fund "semver-checks@$SEMVER_CHECKS_VERSION"
+          npm audit signatures
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Compare APIs
+        run: |
+          out="$RUNNER_TEMP/api-level"
+          mkdir -p "$out"
+          path="${WORKING_DIRECTORY%/}"
+          new="$GITHUB_WORKSPACE/head/$path"
+          old="$GITHUB_WORKSPACE/base/$path"
+          published() {
+            [[ -f "$1/package.json" && -f "$1/tsconfig.json" ]] && jq -e '(.private != true)
+              and ((.exports // .types // .typings // .main // null) != null)' "$1/package.json" > /dev/null
+          }
+          shown="${path#./}"
+          [[ "$shown" == "." || -z "$shown" ]] && shown="the repository's root"
+          if ! published "$old"; then
+            level=compatible
+            printf '#### `%s`: %s\n\nThe package is published for the first time, so all of its API is added.\n' \
+              "$shown" "$level" > "$out/report.md"
+          elif ! semver-checks compare --format json "$old" "$new" > "$RUNNER_TEMP/semver-checks.json" \
+              2> "$RUNNER_TEMP/semver-checks.err"; then
+            level=none
+            echo "::warning::The API of $shown isn't compared, so it counts as unchanged: semver-checks couldn't load it at the merge base or in the pull request. See the job summary."
+            {
+              echo "#### \`$shown\`: not compared"
+              echo
+              echo '~~~'
+              head -c 4000 "$RUNNER_TEMP/semver-checks.err"
+              echo
+              echo '~~~'
+            } > "$out/report.md"
+          else
+            # A proven break is major. A heuristic one counts as an addition, so the title must at
+            # least declare a minor change.
+            level="$(jq -r '.summary as $s
+              | if ($s.majorProven // 0) > 0 then "incompatible"
+                elif ($s.minor // 0) > 0 or ($s.majorReview // 0) > 0 then "compatible"
+                else "none" end' "$RUNNER_TEMP/semver-checks.json")"
+            {
+              echo "#### \`$shown\`: $level"
+              echo
+              if [[ "$level" != none ]]; then
+                echo '~~~'
+                jq -r '.changes[]
+                  | select(.severity == "major" or .severity == "minor")
+                  | "\(if .severity == "major" then "incompatible" else "compatible" end)"
+                    + "\(if .severity == "major" and .confidence != "proven" then " (heuristic)" else "" end)"
+                    + ": \(.message)"' "$RUNNER_TEMP/semver-checks.json"
+                echo '~~~'
+              fi
+            } > "$out/report.md"
+          fi
+          echo "$level" > "$out/level"
+          {
+            echo "### TypeScript API changes: $level"
+            echo
+            cat "$out/report.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::The exported API of $shown: $level"
+      - name: Upload API Level
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: api-level.typescript.${{ needs.project.outputs.slug }}.package
+          path: |
+            ${{ runner.temp }}/api-level/level
+            ${{ runner.temp }}/api-level/report.md
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+
+  # Compares the title with the api job's level; see API level at the top, and _api-level.yml.
+  api-level:
+    name: API
+    needs: [project, api]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+      && needs.project.outputs.api == 'true' && needs.api.result == 'success' }}
+    permissions:
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      pull-requests: read # Read the pull request's title
+    uses: $/.github/workflows/_api-level.yml
+    with:
+      levels: api-level.typescript.${{ needs.project.outputs.slug }}.*
+      verdict: title-level.typescript.${{ needs.project.outputs.slug }}
+      minor-types: ${{ inputs.minor-types }}
+      subject: TypeScript API

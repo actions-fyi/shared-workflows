@@ -1,14 +1,15 @@
 name: Title Level
 # A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
-# releases it under immutable tags. It is called by the PR Metadata listener on completed runs of
-# the workflows that call _go.yml, so inside it github.event is the workflow_run payload, and the
-# token and secrets are the base repository's.
+# releases it under immutable tags. It is called by the PR Metadata listener on failed first runs
+# of the workflows that call _go.yml and _typescript.yml, so inside it github.event is the
+# workflow_run payload, and the token and secrets are the base repository's.
 #
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #
-# The api-level job of _go.yml fails when a pull request's title declares a lower level than its
-# change to the exported Go API has, and hands its verdict on as the artifacts title-level.*: the
-# level the change requires, and the types that declare a minor change. When that check failed in
+# The API Level job of _api-level.yml, which _go.yml and _typescript.yml call, fails when a pull
+# request's title declares a lower level than its change to the exported API has, and hands its
+# verdict on as the artifacts title-level.*: the level the change requires, and the types that
+# declare a minor change. When that check failed in
 # a run's first attempt, this raises the title to the required level:
 # - To major, by adding ! after the type or scope, whatever the type: fix: becomes fix!:. That needs
 #   no judgement, so no agent runs, and nothing from the pull request reaches one.
@@ -61,7 +62,7 @@ env:
   # The pull request data Claude reads.
   CONTEXT_DIR: .title-level
   CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
-  # The name of _go.yml's job that compares the title; callers add a prefix.
+  # The name of _api-level.yml's job that compares the title; callers add a prefix.
   LEVEL_JOB: API Level
 
 defaults:
@@ -192,8 +193,8 @@ jobs:
       - name: Download API Changes
         uses: actions/download-artifact@v8.0.2
         with:
-          pattern: go-api.*
-          path: ${{ runner.temp }}/go-api
+          pattern: api-level.*
+          path: ${{ runner.temp }}/api-levels
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
       - name: Collect Pull Request
@@ -217,7 +218,7 @@ jobs:
           fi
           # The API changes the check found, as code identifiers; like the diff, not screened.
           shopt -s nullglob
-          for report in "$RUNNER_TEMP"/go-api/*/report.md; do
+          for report in "$RUNNER_TEMP"/api-levels/*/report.md; do
             cat -- "$report"
           done > "$dir/api.md"
       - name: Upload Pull Request
@@ -303,11 +304,12 @@ jobs:
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ needs.resolve.outputs.number }}
 
-            This pull request adds to the exported Go API without breaking it, so its title must
-            declare a minor change, but its type declares a patch. Pick the Conventional Commits
-            type that describes the change, from the types in ${{ env.CONTEXT_DIR }}/types.txt.
+            This pull request adds to its package's exported API without breaking it, so its
+            title must declare a minor change, but its type declares a patch. Pick the
+            Conventional Commits type that describes the change, from the types in
+            ${{ env.CONTEXT_DIR }}/types.txt.
             Usually these are:
-            - feat: the change gives the module's users a new capability, such as new API meant
+            - feat: the change gives the package's users a new capability, such as new API meant
               for them, or new behaviour.
             - refactor: the change restructures code without a new capability for users, even
               where that exports new identifiers, such as moving code into a new package, or
@@ -421,7 +423,8 @@ jobs:
 
   # The token's title edit starts no workflow, so the failed API Level jobs are re-run, alone: the
   # run's other jobs, such as failed tests, gain nothing from it. A run has one API Level job per
-  # call of _go.yml; while the first re-runs, GitHub refuses the next, which is then reported.
+  # call of _go.yml or _typescript.yml; while the first re-runs, GitHub refuses the next, which is
+  # then reported.
   rerun:
     name: Re-run API Level
     needs: apply

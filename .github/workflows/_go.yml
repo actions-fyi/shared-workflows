@@ -103,7 +103,8 @@ name: Test
 #
 # API level, on pull requests only. The api job compares the exported API of each module of the
 # pull request's head with the one at its merge base with apidiff (golang.org/x/exp/apidiff), and
-# the api-level job fails when the title declares a lower level than the change has:
+# the api-level job, which calls _api-level.yml, fails when the title declares a lower level than
+# the change has:
 # - An incompatible change, such as a removed or changed function, type or field, a method added
 #   to an interface, a removed package or a new module path, is major: the title needs ! after the
 #   type or scope.
@@ -125,18 +126,18 @@ name: Test
 # request's code no more than the check job's build does, so the api job holds the same read-only
 # token. apidiff runs through a small program of this file's, apilevel, which skips what isn't API
 # and prints the level; it's built from APIDIFF_VERSION below, which the go command verifies against
-# the checksum database. The api-level job runs no code: it reads the api job's levels from
-# artifacts, and the title through the API, never from the event, so a re-run after a title edit
-# sees the new title. It hands its verdict on as the artifact title-level.<working directory>, which
+# the checksum database. Each api job hands its level on as the artifact
+# api-level.go.<working directory>.<module directory>. _api-level.yml compares them with the title,
+# runs no code, and hands its verdict on as title-level.go.<working directory>, which
 # _title-level.yml reads to fix the title: ! is added without an agent, and Claude picks the type
-# for a minor change. A re-run of the api-level job alone, as _title-level.yml and
+# for a minor change. A re-run of its API Level job alone, as _title-level.yml and
 # _metadata-rerun.yml do after a title changed, checks the new title against the levels of the
 # first attempt.
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
 #   contents: read       # project: list the modules; check, lint, api: check the repository out
-#   pull-requests: read  # api-level: read the pull request's title
+#   pull-requests: read  # api-level: read the pull request's title (_api-level.yml)
 on:
   workflow_call:
     inputs:
@@ -1139,7 +1140,7 @@ jobs:
       - name: Upload API Level
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: go-api.${{ needs.project.outputs.slug }}.${{ steps.cache.outputs.slug }}
+          name: api-level.go.${{ needs.project.outputs.slug }}.${{ steps.cache.outputs.slug }}
           path: |
             ${{ runner.temp }}/go-api/level
             ${{ runner.temp }}/go-api/report.md
@@ -1147,123 +1148,19 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # Compares the title with the api job's levels; see API level at the top. Runs no code from the
-  # repository and checks nothing out.
+  # Compares the title with the api job's levels; see API level at the top, and _api-level.yml.
   api-level:
-    name: API Level
+    name: API
     needs: [project, api]
     if: >-
       ${{ !cancelled() && github.event_name == 'pull_request'
       && needs.project.outputs.check == 'true' && needs.api.result == 'success' }}
-    runs-on: ubuntu-24.04-firewall
-    timeout-minutes: 5
-    concurrency:
-      group: go-api-level-${{ github.ref }}-${{ inputs.working-directory }}
-      cancel-in-progress: true
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: read # Read the pull request's title
-    steps:
-      - name: Download API Levels
-        uses: actions/download-artifact@v8.0.2
-        with:
-          pattern: go-api.${{ needs.project.outputs.slug }}.*
-          path: ${{ runner.temp }}/go-api
-      # The title is read through the API: a re-run after a title edit keeps the event of the first
-      # attempt, whose title is the old one.
-      - name: Check Title Level
-        id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          MINOR_TYPES: ${{ inputs.minor-types }}
-        run: |
-          shopt -s nullglob
-          rank() {
-            case "$1" in
-              patch) echo 0 ;;
-              minor) echo 1 ;;
-              major) echo 2 ;;
-            esac
-          }
-          read -r -a minor_types <<< "${MINOR_TYPES//,/ }"
-          for type in "${minor_types[@]}"; do
-            if [[ ! "$type" =~ ^[a-z]+$ ]]; then
-              echo "::error::The minor-types input must hold Conventional Commits types of lowercase letters."
-              exit 1
-            fi
-          done
-
-          files=("$RUNNER_TEMP"/go-api/*/level)
-          if (( ${#files[@]} == 0 )); then
-            echo "::error::The api job handed on no API level."
-            exit 1
-          fi
-          required=patch
-          for file in "${files[@]}"; do
-            case "$(< "$file")" in
-              none) ;;
-              compatible) [[ "$required" == patch ]] && required=minor ;;
-              incompatible) required=major ;;
-              *)
-                echo "::error::$file holds no API level."
-                exit 1
-                ;;
-            esac
-          done
-
-          title="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .title)"
-          type=""
-          declared=patch
-          if [[ "$title" =~ ^([a-z]+)(\([^\)]+\))?(!)?:\ [^[:space:]] ]]; then
-            type="${BASH_REMATCH[1]}"
-            if [[ -n "${BASH_REMATCH[3]}" ]]; then
-              declared=major
-            elif [[ " ${minor_types[*]} " == *" $type "* ]]; then
-              declared=minor
-            fi
-          fi
-
-          # The verdict _title-level.yml reads to fix the title.
-          verdict="$RUNNER_TEMP/title-level"
-          mkdir -p "$verdict"
-          jq -n --arg required "$required" --arg declared "$declared" \
-            --args '{required: $required, declared: $declared, "minor-types": $ARGS.positional}' \
-            "${minor_types[@]}" > "$verdict/verdict.json"
-
-          {
-            echo "### Title Level"
-            echo
-            echo "| Required by the API | Declared by the title |"
-            echo "| --- | --- |"
-            echo "| $required | $declared |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          message=""
-          if (( $(rank "$declared") < $(rank "$required") )); then
-            # Not a ${type:-...} default: bash reads a quote in it as the start of a string.
-            shown="$type"
-            [[ -z "$shown" ]] && shown="not a Conventional Commits title"
-            if [[ "$required" == major ]]; then
-              message="This pull request changes the exported Go API incompatibly, a major change, but its title ($shown) declares a $declared change. Add ! after the type or scope, or keep the API compatible. See the job summary of the API jobs for the changes."
-            else
-              message="This pull request adds to the exported Go API, a minor change, but its title ($shown) declares a patch. Use one of the types $(IFS=,; echo "${minor_types[*]}" | sed 's/,/, /g'), or ! for a major change. See the job summary of the API jobs for the changes."
-            fi
-            message+=" Where the repository has the PR Metadata workflow, the title is fixed and this job re-run; otherwise, re-run it after editing the title."
-          fi
-          echo "message=$message" >> "$GITHUB_OUTPUT"
-      - name: Upload Verdict
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: title-level.${{ needs.project.outputs.slug }}
-          path: ${{ runner.temp }}/title-level/verdict.json
-          retention-days: 1
-          if-no-files-found: error
-          overwrite: true
-      - name: Report Title Level
-        if: steps.check.outputs.message != ''
-        env:
-          MESSAGE: ${{ steps.check.outputs.message }}
-        run: |
-          echo "::error::$MESSAGE"
-          exit 1
+    uses: $/.github/workflows/_api-level.yml
+    with:
+      levels: api-level.go.${{ needs.project.outputs.slug }}.*
+      verdict: title-level.go.${{ needs.project.outputs.slug }}
+      minor-types: ${{ inputs.minor-types }}
+      subject: Go API

@@ -1,0 +1,175 @@
+name: API Level
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags. The API checks of _go.yml and _typescript.yml call it as their
+# sibling with `uses: $/.github/workflows/_api-level.yml`, after their api job, in the pull
+# request's run; it runs in the caller's context: its event and token.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# Compares a pull request's title with the level of its change to the exported API, which the
+# caller's api job hands on as artifacts matching the levels input, each holding a file level with
+# none, compatible or incompatible, and fails when the title declares less:
+# - An incompatible change is major: the title needs ! after the type or scope.
+# - Only compatible changes are minor: the title needs one of the minor-types input's types, or !.
+# - No change asks for nothing: any title passes, since a change of behaviour, such as a new
+#   command-line flag, is a feature that no API shows.
+# Every other type declares a patch, as does a title that isn't a Conventional Commits title.
+#
+# It runs no code from the repository and checks nothing out. It reads the title through the API,
+# never from the event, so a re-run after a title edit sees the new title. It hands its verdict on
+# as the artifact the verdict input names, title-level.<language>.<working directory> by
+# convention: {required, declared, minor-types}, with required and declared one of patch, minor and
+# major. _title-level.yml reads it to fix the title, and re-runs this job, by its name, API Level,
+# which it and _metadata-rerun.yml look for; it must not change without them.
+#
+# The calling job must grant what the level job declares, or the call fails before anything runs:
+#   contents: read       # the egress firewall reads .github/egress-firewall.yaml
+#   pull-requests: read  # read the pull request's title
+on:
+  workflow_call:
+    inputs:
+      levels:
+        description: The pattern of the artifacts that hold the API levels, e.g. api-level.go.root.*.
+        type: string
+        required: true
+      verdict:
+        description: The name of the artifact the verdict is handed on as.
+        type: string
+        required: true
+      minor-types:
+        description: >-
+          The Conventional Commits types that declare a minor change, separated by spaces or commas.
+        type: string
+        required: false
+        default: feat refactor
+      subject:
+        description: What the API is, for the messages, e.g. Go API.
+        type: string
+        required: false
+        default: API
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  level:
+    name: API Level
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    concurrency:
+      group: api-level-${{ github.ref }}-${{ inputs.verdict }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      pull-requests: read # Read the pull request's title
+    env:
+      LEVELS: ${{ inputs.levels }}
+    steps:
+      - name: Download API Levels
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: ${{ inputs.levels }}
+          path: ${{ runner.temp }}/api-levels
+      # The title is read through the API: a re-run after a title edit keeps the event of the first
+      # attempt, whose title is the old one.
+      - name: Check Title Level
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MINOR_TYPES: ${{ inputs.minor-types }}
+          SUBJECT: ${{ inputs.subject }}
+        run: |
+          shopt -s nullglob
+          rank() {
+            case "$1" in
+              patch) echo 0 ;;
+              minor) echo 1 ;;
+              major) echo 2 ;;
+            esac
+          }
+          read -r -a minor_types <<< "${MINOR_TYPES//,/ }"
+          for type in "${minor_types[@]}"; do
+            if [[ ! "$type" =~ ^[a-z]+$ ]]; then
+              echo "::error::The minor-types input must hold Conventional Commits types of lowercase letters."
+              exit 1
+            fi
+          done
+
+          files=("$RUNNER_TEMP"/api-levels/*/level)
+          if (( ${#files[@]} == 0 )); then
+            echo "::error::The api job handed on no API level matching $LEVELS."
+            exit 1
+          fi
+          required=patch
+          for file in "${files[@]}"; do
+            case "$(< "$file")" in
+              none) ;;
+              compatible) [[ "$required" == patch ]] && required=minor ;;
+              incompatible) required=major ;;
+              *)
+                echo "::error::$file holds no API level."
+                exit 1
+                ;;
+            esac
+          done
+
+          title="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .title)"
+          type=""
+          declared=patch
+          if [[ "$title" =~ ^([a-z]+)(\([^\)]+\))?(!)?:\ [^[:space:]] ]]; then
+            type="${BASH_REMATCH[1]}"
+            if [[ -n "${BASH_REMATCH[3]}" ]]; then
+              declared=major
+            elif [[ " ${minor_types[*]} " == *" $type "* ]]; then
+              declared=minor
+            fi
+          fi
+
+          # The verdict _title-level.yml reads to fix the title.
+          verdict="$RUNNER_TEMP/title-level"
+          mkdir -p "$verdict"
+          jq -n --arg required "$required" --arg declared "$declared" \
+            --args '{required: $required, declared: $declared, "minor-types": $ARGS.positional}' \
+            "${minor_types[@]}" > "$verdict/verdict.json"
+
+          {
+            echo "### Title Level"
+            echo
+            echo "| Required by the API | Declared by the title |"
+            echo "| --- | --- |"
+            echo "| $required | $declared |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          message=""
+          if (( $(rank "$declared") < $(rank "$required") )); then
+            # Not a ${type:-...} default: bash reads a quote in it as the start of a string.
+            shown="$type"
+            [[ -z "$shown" ]] && shown="not a Conventional Commits title"
+            if [[ "$required" == major ]]; then
+              message="This pull request changes the exported $SUBJECT incompatibly, a major change, but its title ($shown) declares a $declared change. Add ! after the type or scope, or keep the API compatible. See the job summary of the API jobs for the changes."
+            else
+              message="This pull request adds to the exported $SUBJECT, a minor change, but its title ($shown) declares a patch. Use one of the types $(IFS=,; echo "${minor_types[*]}" | sed 's/,/, /g'), or ! for a major change. See the job summary of the API jobs for the changes."
+            fi
+            message+=" Where the repository has the PR Metadata workflow, the title is fixed and this job re-run; otherwise, re-run it after editing the title."
+          fi
+          echo "message=$message" >> "$GITHUB_OUTPUT"
+      - name: Upload Verdict
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ inputs.verdict }}
+          path: ${{ runner.temp }}/title-level/verdict.json
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+      - name: Report Title Level
+        if: steps.check.outputs.message != ''
+        env:
+          MESSAGE: ${{ steps.check.outputs.message }}
+        run: |
+          echo "::error::$MESSAGE"
+          exit 1
