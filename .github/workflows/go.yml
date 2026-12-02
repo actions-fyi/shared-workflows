@@ -1,5 +1,6 @@
-name: Test
+name: Test Go
 # This repository's caller of its own shared workflow _go.yml, which holds the check; see there. It
+# has the name of the org ruleset's caller, which listeners such as pr-metadata.yml follow. It
 # calls the sibling with `$/`, so a pull request runs its own version of it. The org ruleset doesn't
 # run in this repository, so this caller covers its pull requests and merge groups.
 #

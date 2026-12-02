@@ -19,9 +19,9 @@ name: Re-run Lint Metadata
 # pull request's head commit: the failed jobs of a run that failed, the whole run of one that
 # passed. The check reads the title through the API, so the re-run sees the new one.
 #
-# The Go check's API Level job, of _go.yml, compares the title with the pull request's API changes,
-# so it is re-run too, on its own, in the latest run of the head commit of each workflow that has
-# it, passed or failed.
+# The API Level job of the Go and TypeScript checks, of _api-level.yml, compares the title with the
+# pull request's API changes, so it is re-run too, on its own, in the latest run of the head commit
+# of each of those workflows, passed or failed.
 #
 # A run that is still queued or in progress is left alone, as is a head commit without a run, such
 # as one in a repository the ruleset doesn't cover. A re-run is that run's second attempt, which
@@ -45,9 +45,9 @@ permissions: {}
 env:
   # The relay job's name ends with this; callers add a prefix.
   RELAY_JOB: Relay Title Edit
-  # The Go check's workflows, the org ruleset's and the template's, and its job that compares the
-  # title with the API changes, whose name ends with LEVEL_JOB; see _go.yml.
-  GO_RUNS: Test Go,Test
+  # The workflows of the Go and TypeScript checks, and their job that compares the title with the
+  # API changes, whose name ends with LEVEL_JOB; see _api-level.yml.
+  LEVEL_RUNS: Test Go,Test TypeScript
   LEVEL_JOB: API Level
 
 jobs:
@@ -108,10 +108,10 @@ jobs:
               return [...latest.values()];
             };
 
-            // The API Level jobs of the Go check compare the title with the API changes, and read
-            // the title when they run, so each is re-run alone, passed or failed: the run's other
-            // jobs don't read the title. Several workflows are named Test, so the job's name decides.
-            for (const r of latestOf(process.env.GO_RUNS.split(','))) {
+            // The API Level jobs of the Go and TypeScript checks compare the title with the API
+            // changes, and read the title when they run, so each is re-run alone, passed or failed:
+            // the run's other jobs don't read the title.
+            for (const r of latestOf(process.env.LEVEL_RUNS.split(','))) {
               if (r.status !== 'completed') {
                 core.notice(`${r.html_url} is ${r.status}, so its API Level job reads the title when it runs.`);
                 continue;
@@ -136,8 +136,7 @@ jobs:
               }
             }
 
-            // Check Metadata is the old name, which a caller that isn't renamed yet still runs under.
-            const latest = latestOf(['Lint Metadata', 'Check Metadata']);
+            const latest = latestOf(['Lint Metadata']);
             if (latest.length === 0) {
               core.notice(`No Lint Metadata run for ${head_sha}, so nothing is re-run.`);
               return;
