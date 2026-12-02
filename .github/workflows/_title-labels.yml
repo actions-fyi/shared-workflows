@@ -26,8 +26,15 @@ name: Title Labels
 # labels. Pull requests opened by bots are skipped, as in _pr-metadata.yml: they write their own
 # metadata, and a Renovate fix(deps) title isn't a bug.
 #
-# It runs no agent and checks nothing out. It reads the pull request's title and labels through the
-# API when it runs, never from the event, so a run that waited for another reads the latest title.
+# The title input carries the title Claude wrote in the rewrite job of _pr-metadata.yml, once
+# _screen.yml passed it and the apply-title job applied it, so the labels follow Claude's title
+# rather than whatever the API returns while the edit settles. Without it, as on a run of Relay
+# Title Edit, the title is read through the API when this runs, never from the event, so a run that
+# waited for another reads the latest title. Either way, the title is checked against the
+# Conventional Commits form here before anything is derived from it.
+#
+# It runs no agent and checks nothing out. The pull request's current labels, and whether a bot
+# opened it, always come from the API: no caller has them.
 #
 # The calling job must grant what the labels job declares, or the call fails before anything runs:
 #   contents: read        # the egress firewall reads .github/egress-firewall.yaml
@@ -47,6 +54,13 @@ on:
         description: >-
           Untrusted: Haiku's structured output, {"labels": [...]}, with the labels to add besides
           the title's. Empty adds none.
+        type: string
+        required: false
+        default: ""
+      title:
+        description: >-
+          The title Claude wrote, once it passed _screen.yml and was applied. Empty reads the title
+          through the API.
         type: string
         required: false
         default: ""
@@ -83,6 +97,7 @@ jobs:
         env:
           PR_NUMBER: ${{ inputs.pull-request }}
           SUGGESTED: ${{ inputs.labels }}
+          TITLE: ${{ inputs.title }}
         with:
           script: |
             const { owner, repo } = context.repo;
@@ -123,6 +138,9 @@ jobs:
               owner, repo, per_page: 100,
             })).map((l) => l.name));
             const current = new Set(pr.labels.map((l) => l.name));
+            // Claude's applied title when the caller has one, else the title as the API has it.
+            const title = process.env.TITLE || pr.title;
+            core.notice(`The labels follow the title ${process.env.TITLE ? 'Claude wrote' : 'the API returned'}.`);
 
             const typeLabels = new Map();
             for (const line of process.env.TYPE_LABELS.split('\n')) {
@@ -135,7 +153,7 @@ jobs:
             // The labels the title implies, or null for a title that isn't a Conventional
             // Commits title. The type is checked by Lint Metadata, so any lowercase word passes.
             let implied = null;
-            const match = /^([a-z]+)(\([^)]+\))?(!)?: \S/.exec(pr.title);
+            const match = /^([a-z]+)(\([^)]+\))?(!)?: \S/.exec(title);
             if (match) {
               implied = new Set();
               if (typeLabels.has(match[1])) implied.add(typeLabels.get(match[1]));

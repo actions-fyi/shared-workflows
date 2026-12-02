@@ -330,13 +330,14 @@ jobs:
             ${{ steps.pr.outputs.body }}
             END
 
-  # Runs no agent. Applies Haiku's labels, when the classify job ran, together with the type labels
-  # the title implies, which win over them; see _title-labels.yml. It waits for the title fix, when
-  # there is one, so the labels follow the final title, and runs on every first run of Lint
-  # Metadata, so they also follow a title changed by a push's own run.
+  # Runs no agent. Takes Claude's output as its input: Haiku's labels, when the classify job ran,
+  # and Claude's title, when the apply-title job applied it. It applies the labels together with the
+  # type labels the title implies, which win over them; see _title-labels.yml. Without a title of
+  # Claude's, it reads the title through the API. It runs on every first run of Lint Metadata, so
+  # the labels also follow a title changed by a push's own run.
   labels:
     name: Labels
-    needs: [resolve, classify, apply-title]
+    needs: [resolve, classify, rewrite, apply-title]
     if: ${{ !cancelled() && needs.resolve.outputs.number != '' }}
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
@@ -346,6 +347,8 @@ jobs:
     with:
       pull-request: ${{ needs.resolve.outputs.number }}
       labels: ${{ needs.classify.outputs.labels }}
+      # Claude's title, only once the screen passed it and it was applied; otherwise the API's.
+      title: ${{ needs.apply-title.outputs.applied == 'true' && needs.rewrite.outputs.title || '' }}
 
   rewrite:
     name: Rewrite PR Title
