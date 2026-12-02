@@ -10,8 +10,10 @@ name: Title Labels
 # - The type of a Conventional Commits title has the label TYPE_LABELS maps it to, feat the feature
 #   label, fix the bug label, and so on; a type without one has none.
 # - A title with ! before the colon, a breaking change, has the BREAKING_LABEL label.
-# Every label TYPE_LABELS names and BREAKING_LABEL are type labels: one the title doesn't imply is
-# removed, whoever added it. Other labels, such as topic labels, stay as they are. A title that
+# - A title whose scope SCOPE_LABELS names has that scope's label: fix(security): has the security
+#   label. A scope may list several, separated by commas.
+# Every label TYPE_LABELS and SCOPE_LABELS name and BREAKING_LABEL are type labels: one the title
+# doesn't imply is removed, whoever added it, so a security change says so in its scope. Other labels, such as topic labels, stay as they are. A title that
 # isn't a Conventional Commits title implies nothing, so the type labels are left alone until it is
 # one; Lint Metadata fails it meanwhile. The labels TYPE_LABELS maps to are the ones that only name
 # a type: ci, build and chore have no label of their own, since workflows, build and maintenance
@@ -76,6 +78,9 @@ env:
     perf=performance
     refactor=refactor
   BREAKING_LABEL: breaking
+  # Each Conventional Commits scope with a label, as scope=label.
+  SCOPE_LABELS: |
+    security=security
   # As many suggested labels as the classify job of _pr-metadata.yml may return.
   MAX_SUGGESTED: 3
 
@@ -142,13 +147,18 @@ jobs:
             const title = process.env.TITLE || pr.title;
             core.notice(`The labels follow the title ${process.env.TITLE ? 'Claude wrote' : 'the API returned'}.`);
 
-            const typeLabels = new Map();
-            for (const line of process.env.TYPE_LABELS.split('\n')) {
-              const [type, label] = line.split('=').map((s) => s?.trim());
-              if (type && label) typeLabels.set(type, label);
-            }
+            const mapping = (text) => {
+              const map = new Map();
+              for (const line of text.split('\n')) {
+                const [key, label] = line.split('=').map((s) => s?.trim());
+                if (key && label) map.set(key, label);
+              }
+              return map;
+            };
+            const typeLabels = mapping(process.env.TYPE_LABELS);
+            const scopeLabels = mapping(process.env.SCOPE_LABELS);
             const breaking = process.env.BREAKING_LABEL;
-            const managed = new Set([...typeLabels.values(), breaking]);
+            const managed = new Set([...typeLabels.values(), ...scopeLabels.values(), breaking]);
 
             // The labels the title implies, or null for a title that isn't a Conventional
             // Commits title. The type is checked by Lint Metadata, so any lowercase word passes.
@@ -158,6 +168,9 @@ jobs:
               implied = new Set();
               if (typeLabels.has(match[1])) implied.add(typeLabels.get(match[1]));
               if (match[3]) implied.add(breaking);
+              for (const scope of (match[2] ?? '').slice(1, -1).split(',').map((s) => s.trim())) {
+                if (scopeLabels.has(scope)) implied.add(scopeLabels.get(scope));
+              }
               core.notice(`The title's type is ${match[1]}${match[3] ? ', a breaking change' : ''}.`);
             } else {
               core.notice('The title isn\'t a Conventional Commits title, so the type labels are left alone.');
