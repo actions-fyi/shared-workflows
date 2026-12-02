@@ -21,7 +21,8 @@ name: Title Level
 # and neither does a re-run after a title edit, so a title edited by hand is never raised.
 #
 # A title that isn't a Conventional Commits title is left to _pr-metadata.yml, which rewrites it
-# first. A title that changed since the check ran, or already declares enough, is left alone. A
+# first. A title that changed since the check ran, or already declares enough, such as one the
+# level review of _pr-metadata.yml raised, is left alone, and the check re-run to read it. A
 # pull request opened by a bot is skipped: it writes its own metadata.
 #
 # Under workflow_run this gets a write token and the secrets for fork pull requests too, so it
@@ -86,7 +87,7 @@ jobs:
       number: ${{ steps.resolve.outputs.number }}
       # The title the fix starts from; the apply job leaves a title that changed since alone.
       title: ${{ steps.resolve.outputs.title }}
-      # bang: add !; type: Claude picks a minor type.
+      # bang: add !; type: Claude picks a minor type; rerun: the title already declares enough.
       mode: ${{ steps.resolve.outputs.mode }}
       minor-types: ${{ steps.resolve.outputs.minor-types }}
     steps:
@@ -165,7 +166,11 @@ jobs:
             }
             const declared = match[3] ? 'major' : minorTypes.has(match[1]) ? 'minor' : 'patch';
             if (ranks[declared] >= ranks[required]) {
-              core.notice(`The title declares a ${declared} change, enough for the ${required} change the API requires.`);
+              // Raised since the check read it, e.g. by _pr-metadata.yml's level review: the check
+              // only needs to read it again.
+              core.notice(`The title now declares a ${declared} change, enough for the ${required} change the API requires: the check is re-run.`);
+              core.setOutput('number', String(pr.number));
+              core.setOutput('mode', 'rerun');
               return;
             }
             const mode = required === 'major' ? 'bang' : 'type';
@@ -425,10 +430,13 @@ jobs:
   # run's other jobs, such as failed tests, gain nothing from it. A run has one API Level job per
   # call of _go.yml or _typescript.yml; while the first re-runs, GitHub refuses the next, which is
   # then reported.
+  # Also when the title changed meanwhile, or already declared enough: the check reads it again,
+  # and a title that still declares too little fails it in its second attempt, which starts nothing.
   rerun:
     name: Re-run API Level
-    needs: apply
-    if: needs.apply.outputs.title != ''
+    needs: [resolve, apply]
+    if: >-
+      ${{ !cancelled() && (needs.resolve.outputs.mode == 'rerun' || needs.apply.result == 'success') }}
     runs-on: ubuntu-24.04-firewall
     timeout-minutes: 5
     permissions:
