@@ -78,7 +78,7 @@ permissions: {}
 env:
   # The pnpm of a package that pins none in packageManager or devEngines.packageManager.
   # renovate: datasource=npm depName=pnpm
-  PNPM_VERSION: 12.25.1
+  PNPM_VERSION: 12.26.0
 
 defaults:
   run:
