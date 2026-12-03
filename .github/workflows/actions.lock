@@ -95,7 +95,8 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'anthropics/claude-code-action@v1.0.292'
     '.github/workflows/_triage.yml':
-        - 'actions/github-script@v9.0.0'
+        - 'actions/checkout@v7.0.1'
+        - 'anthropics/claude-code-action@v1.0.292'
     '.github/workflows/_typescript.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/github-script@v9.0.0'
