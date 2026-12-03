@@ -96,7 +96,7 @@ jobs:
             echo "pnpm-version=$pnpm_version"
           } >> "$GITHUB_OUTPUT"
       - name: Set Up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
