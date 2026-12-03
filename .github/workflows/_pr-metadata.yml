@@ -22,7 +22,9 @@ name: PR Metadata
 #   shows; a change of behaviour, or a break that keeps the signatures, needs a reader. Haiku
 #   answers a level, the type that describes the change, and how sure it is, in fixed words only.
 #   When it is sure and the title declares less, the title is raised: ! is added for a major
-#   change, and Haiku's type, feat or refactor, put in for a minor one. When it is sure and the
+#   change, and Haiku's type, feat or refactor, put in for a minor one. Only an author with write
+#   access gets a raise: the diff isn't screened, so a pull request from anyone else could steer
+#   the answer about itself, and gets the raise as a suggestion instead. When it is sure and the
 #   title declares more, a comment suggests the lower level and the title stays: an extra release
 #   is cheap, and the author may know better. A first run whose title is invalid has the rewrite
 #   job choose the type and ! from the diff instead, and one whose texts the guard doesn't judge
@@ -756,25 +758,37 @@ jobs:
               core.notice('Deleted the earlier suggestion of a lower level.');
             };
 
-            if (ranks[level] > ranks[declared]) {
-              // ! keeps the type, whatever it is; a minor level takes Haiku's minor type.
-              const title = level === 'major' ? `${current}${scope}!${rest}` : `${type}${scope}${rest}`;
-              await github.rest.pulls.update({ owner, repo, pull_number: issue_number, title });
-              core.notice(`Haiku reads a ${level} change, and the title declared a ${declared}: raised it to "${title}".`);
-              await dropSuggestion();
-            } else if (ranks[level] < ranks[declared]) {
-              // Only fixed words: the levels and a type of TITLE_TYPES.
+            // Writes or updates the one suggestion comment, of fixed words only: the levels and a
+            // type of TITLE_TYPES.
+            const suggest = async (prefix, reason) => {
               const body = [
                 marker,
-                `The title declares a **${declared}** change, but Claude reads the changes as a **${level}** one, which the type \`${type}\` declares, without \`!\`.`,
-                'The title is left as it is, since releasing more than needed does no harm. Edit it if Claude is right.',
+                `The title declares a **${declared}** change, but Claude reads the changes as a **${level}** one, which \`${prefix}\` declares.`,
+                reason,
               ].join('\n\n');
               if (suggestion) {
                 await github.rest.issues.updateComment({ owner, repo, comment_id: suggestion.id, body });
               } else {
                 await github.rest.issues.createComment({ owner, repo, issue_number, body });
               }
-              core.notice(`Haiku reads a ${level} change, and the title declares a ${declared}: suggested ${type}.`);
+              core.notice(`Haiku reads a ${level} change, and the title declares a ${declared}: suggested ${prefix}.`);
+            };
+
+            // ! keeps the type, whatever it is; a minor level takes Haiku's minor type.
+            const raised = level === 'major' ? `${current}${scope}!` : `${type}${scope}`;
+            if (ranks[level] > ranks[declared]) {
+              // The diff isn't screened, so a pull request can steer Haiku's answer about itself.
+              // Only an author with write access gets the title raised; anyone else, a suggestion.
+              if (!['OWNER', 'MEMBER', 'COLLABORATOR'].includes(pr.author_association)) {
+                await suggest(raised, 'The title is left as it is, because the author has no write access to the repository. A maintainer can edit it if Claude is right.');
+                return;
+              }
+              const title = `${raised}${rest}`;
+              await github.rest.pulls.update({ owner, repo, pull_number: issue_number, title });
+              core.notice(`Haiku reads a ${level} change, and the title declared a ${declared}: raised it to "${title}".`);
+              await dropSuggestion();
+            } else if (ranks[level] < ranks[declared]) {
+              await suggest(`${type}${scope}`, 'The title is left as it is, since releasing more than needed does no harm. Edit it if Claude is right.');
             } else {
               core.notice(`Haiku reads a ${level} change, as the title declares.`);
               await dropSuggestion();
