@@ -1,8 +1,8 @@
 name: Triage
 # This repository's caller of its own shared workflow _triage.yml, which classifies opened issues;
 # see there. The provider comes from the organization's Actions variables, each of which may be
-# unset, for _triage.yml's default: LLM_API_FORMAT, LLM_BASE_URL and LLM_MODEL, and ISSUE_TYPES,
-# the organization's issue types as "Name: what it's for" lines. The key is the LLM_API_KEY secret.
+# unset, for _triage.yml's default: LLM_API_FORMAT, LLM_BASE_URL and LLM_MODEL. The key is the
+# LLM_API_KEY secret. The issue types are read from the organization's settings.
 on:
   issues:
     types: [opened]
@@ -26,7 +26,6 @@ jobs:
       api-format: ${{ vars.LLM_API_FORMAT }}
       base-url: ${{ vars.LLM_BASE_URL }}
       model: ${{ vars.LLM_MODEL }}
-      issue-types: ${{ vars.ISSUE_TYPES }}
     secrets:
       LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
       PROMPT_GUARD_CLIENT_ID: ${{ secrets.PROMPT_GUARD_CLIENT_ID }}

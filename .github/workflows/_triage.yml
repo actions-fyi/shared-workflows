@@ -23,16 +23,16 @@ name: Triage
 # description names, so a caller can pass organization variables that may be unset.
 #
 # The answer is untrusted: the apply job keeps only the names of the repository's labels, at most
-# three, and an issue type of the issue-types input. Nothing the model writes is printed or posted
-# beyond those names.
+# three, and of its issue types. Nothing the model writes is printed or posted beyond those names.
 #
-# Issue types are the organization's (Settings > Planning > Issue types); the issue-types input
-# lists the ones the model may choose from, by name, as the organization spells them. An issue has
-# one type, and the type labels follow it: type-labels maps types to labels, such as Bug to bug, and
+# Issue types are the organization's (Settings > Planning > Issue types). Both jobs read the
+# repository's enabled ones through GraphQL when they run, with the descriptions set there, which
+# the model reads, so a type renamed or added there needs no change here. Without any, or when
+# they can't be read, only labels are applied. An issue has one type, and the type labels follow it: type-labels maps types to labels, such as Bug to bug, and
 # an issue with a type gets the label of its type and loses the labels of the others; one without
 # a type keeps the model's labels as they are. The type an issue already
 # has, such as one its issue form set, wins over the model's; so does a type label the form set,
-# which then decides the type. A type the organization doesn't have is skipped with a warning.
+# which then decides the type.
 #
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #
@@ -40,8 +40,8 @@ name: Triage
 # anything runs:
 #   contents: read       # classify, apply: the egress firewall reads .github/egress-firewall.yaml
 #   id-token: write      # guard: log in to OpenBao
-#   issues: write        # guard: escalate a flagged issue; classify: read the labels; apply: label
-#                        # the issue and set its type
+#   issues: write        # guard: escalate a flagged issue; classify: read the labels and issue
+#                        # types; apply: label the issue and set its type
 #   pull-requests: write # guard: declared by Prompt Guard's shared workflow, unused on issues
 # The egress firewall's policy must allow the host of base-url, once a repository enforces it.
 on:
@@ -73,17 +73,11 @@ on:
         type: string
         required: false
         default: ""
-      issue-types:
-        description: >-
-          The issue types the model may choose from, one per line, as "Name: what it's for". Empty
-          means Bug, Feature and Task; none sets no type.
-        type: string
-        required: false
-        default: ""
       type-labels:
         description: >-
-          The label of each issue type, one per line, as Type=label. Empty means Bug=bug and
-          Feature=feature; none keeps no labels in step with the type.
+          The label of each issue type, one per line, as Type=label, with the type named as the
+          organization spells it. Empty means Bug=bug and Feature=feature; none keeps no labels in
+          step with the type. GitHub links no label to a type, so this is configuration.
         type: string
         required: false
         default: ""
@@ -104,10 +98,6 @@ permissions: {}
 
 env:
   DEFAULT_MODEL: claude-haiku-5-5
-  DEFAULT_ISSUE_TYPES: |
-    Bug: something doesn't work as it should
-    Feature: a request or idea for something new, or a change to what exists
-    Task: a piece of work to do, such as maintenance, that isn't a bug or a feature
   DEFAULT_TYPE_LABELS: |
     Bug=bug
     Feature=feature
@@ -151,9 +141,9 @@ jobs:
     # key. It hands back names, which it and the apply job check before anything uses them.
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
-      issues: read # Read the repository's labels
+      issues: read # Read the repository's labels and issue types
     outputs:
-      # {labels, type}, checked: existing labels and a type of ISSUE_TYPES.
+      # {labels, type}, checked: the repository's labels and one of its issue types.
       result: ${{ steps.classify.outputs.result }}
     steps:
       - name: Classify
@@ -165,7 +155,6 @@ jobs:
           BASE_URL: ${{ inputs.base-url }}
           MODEL: ${{ inputs.model || env.DEFAULT_MODEL }}
           STRUCTURED_OUTPUT: ${{ inputs.structured-output || 'true' }}
-          ISSUE_TYPES: ${{ inputs.issue-types || env.DEFAULT_ISSUE_TYPES }}
         with:
           script: |
             const { owner, repo } = context.repo;
@@ -191,13 +180,21 @@ jobs:
             const labels = (await github.paginate(github.rest.issues.listLabelsForRepo, {
               owner, repo, per_page: 100,
             })).map((l) => ({ name: l.name, description: l.description ?? '' }));
-            const types = env.ISSUE_TYPES.trim() === 'none' ? [] : env.ISSUE_TYPES.split('\n')
-              .map((line) => line.trim()).filter(Boolean)
-              .map((line) => {
-                const i = line.indexOf(':');
-                return i < 0 ? { name: line, description: '' }
-                  : { name: line.slice(0, i).trim(), description: line.slice(i + 1).trim() };
-              });
+            // The organization's enabled issue types, as this repository sees them.
+            let types = [];
+            try {
+              const { repository } = await github.graphql(`
+                query($owner: String!, $name: String!) {
+                  repository(owner: $owner, name: $name) {
+                    issueTypes(first: 100) { nodes { name description isEnabled } }
+                  }
+                }`, { owner, name: repo });
+              types = (repository?.issueTypes?.nodes ?? [])
+                .filter((t) => t && t.isEnabled !== false)
+                .map((t) => ({ name: t.name, description: t.description ?? '' }));
+            } catch (error) {
+              core.warning(`Couldn't read the issue types, so only labels are chosen: ${error.message}`);
+            }
             if (labels.length === 0 && types.length === 0) {
               core.warning(`${owner}/${repo} has no labels and no issue types to choose from.`);
               return;
@@ -339,15 +336,26 @@ jobs:
         uses: actions/github-script@v9.0.0
         env:
           RESULT: ${{ needs.classify.outputs.result }}
-          ISSUE_TYPES: ${{ inputs.issue-types || env.DEFAULT_ISSUE_TYPES }}
           TYPE_LABELS: ${{ inputs.type-labels || env.DEFAULT_TYPE_LABELS }}
         with:
           script: |
             const { owner, repo } = context.repo;
             const issue_number = context.payload.issue.number;
             const env = process.env;
-            const types = env.ISSUE_TYPES.trim() === 'none' ? [] : env.ISSUE_TYPES.split('\n')
-              .map((line) => line.split(':')[0].trim()).filter(Boolean);
+            // Read again: the model's type must be one the repository has now.
+            let types = [];
+            try {
+              const { repository } = await github.graphql(`
+                query($owner: String!, $name: String!) {
+                  repository(owner: $owner, name: $name) {
+                    issueTypes(first: 100) { nodes { name isEnabled } }
+                  }
+                }`, { owner, name: repo });
+              types = (repository?.issueTypes?.nodes ?? [])
+                .filter((t) => t && t.isEnabled !== false).map((t) => t.name);
+            } catch (error) {
+              core.warning(`Couldn't read the issue types, so the model's type isn't set: ${error.message}`);
+            }
             const typeLabels = new Map();
             if (env.TYPE_LABELS.trim() !== 'none') {
               for (const line of env.TYPE_LABELS.split('\n')) {
@@ -387,7 +395,7 @@ jobs:
                 await github.rest.issues.update({ owner, repo, issue_number, type });
                 core.notice(`Set the type of #${issue_number} to ${type}.`);
               } catch (error) {
-                core.warning(`Couldn't set the type of #${issue_number} to ${type}, which the organization may not have: ${error.message}`);
+                core.warning(`Couldn't set the type of #${issue_number} to ${type}: ${error.message}`);
                 type = '';
               }
             }
