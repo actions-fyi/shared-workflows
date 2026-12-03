@@ -10,7 +10,7 @@ name: PR Metadata
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #
 # For the pull request whose run started the listener, Claude Haiku:
-# - suggests labels for it, if it has no labels yet;
+# - labels it, if it has no labels yet;
 # - rewrites its title, if it isn't a Conventional Commits title, and re-runs the failed jobs of the
 #   pull request's Lint Metadata runs, so that check sees the new title;
 # - writes its description, if it is empty. Later pushes rewrite it, until someone edits it; from
@@ -28,10 +28,6 @@ name: PR Metadata
 #   job choose the type and ! from the diff instead, and one whose texts the guard doesn't judge
 #   clean runs no Claude job at all, so neither is reviewed later; the API and flowpact checks
 #   still hold every title to the level they can prove.
-# Then _title-labels.yml applies the suggested labels together with the type labels the final title
-# implies, such as feature for feat and breaking for !, which win over Haiku's, and removes the
-# type labels it doesn't imply. Title edits by hand reach it through the listener's run of Relay
-# Title Edit.
 #
 # Under pull_request, fork pull requests get no secrets and a read-only token, so this can't run
 # there. Under workflow_run it gets both, for fork pull requests too, which makes everything from
@@ -46,8 +42,7 @@ name: PR Metadata
 #   job_workflow_ref claim to refs/tags/v*, which a commit SHA doesn't match.
 # - Claude runs in jobs with read-only tokens, and its title and description pass _screen.yml, which
 #   fails on anything that looks like a secret, before they are applied. Its labels are checked
-#   against the repository's labels, and its type labels are dropped for the title's. Claude's text
-#   is never printed before it passed the screen.
+#   against the repository's labels. Claude's text is never printed before it passed the screen.
 # - The jobs that write to the pull request or re-run checks hold no secret and run no agent.
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
@@ -55,7 +50,7 @@ name: PR Metadata
 #   actions: write        # rerun: re-run the failed Lint Metadata jobs
 #   contents: read        # screen jobs: check out the default branch
 #   id-token: write       # guard: log in to OpenBao
-#   issues: write         # guard: escalate a flag; classify: read the labels; labels: label
+#   issues: write         # guard: escalate a flag; classify: read the labels; apply-labels: label
 #   pull-requests: write  # read the pull request; apply the title, labels and description
 # and pass the CLAUDE_CODE_OAUTH_TOKEN secret, and the Prompt Guard secrets PROMPT_GUARD_CLIENT_ID,
 # CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.
@@ -282,7 +277,7 @@ jobs:
     concurrency:
       group: pr-metadata-labels-${{ needs.resolve.outputs.number }}
     # Haiku reads untrusted text, so this job can only read. It hands back label names, which the
-    # labels job checks against the repository's labels before adding them.
+    # apply job checks against the repository's labels before adding them.
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: read # Read the repository's labels
@@ -368,28 +363,36 @@ jobs:
             ${{ steps.pr.outputs.body }}
             END
 
-  # Runs no agent. Takes Claude's output as its input: Haiku's labels, when the classify job ran,
-  # and Claude's title, when the apply-title or apply-level job applied one. It applies the labels
-  # together with the type labels the title implies, which win over them; see _title-labels.yml.
-  # Without a title of Claude's, it reads the title through the API. It runs on the first attempt
-  # of every Lint Metadata run, so the labels also follow a title changed by a push's own run.
-  labels:
-    name: Labels
-    needs: [resolve, classify, rewrite, apply-title, apply-level]
-    if: ${{ !cancelled() && needs.resolve.outputs.number != '' }}
+  apply-labels:
+    name: Apply Labels
+    needs: [resolve, classify]
+    if: needs.classify.outputs.labels != ''
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    concurrency:
+      group: pr-metadata-labels-apply-${{ needs.resolve.outputs.number }}
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
-      issues: write # Read the repository's labels; add and remove labels
-      pull-requests: write # Read the pull request; label it
-    uses: $/.github/workflows/_title-labels.yml
-    with:
-      pull-request: ${{ needs.resolve.outputs.number }}
-      labels: ${{ needs.classify.outputs.labels }}
-      # Claude's title, only once the screen passed it and it was applied, or the title the level
-      # review raised; otherwise the API's. A title is either rewritten or reviewed, never both.
-      title: >-
-        ${{ needs.apply-title.outputs.applied == 'true' && needs.rewrite.outputs.title
-        || needs.apply-level.outputs.title || '' }}
+      issues: write # Label the pull request
+      pull-requests: write # Label the pull request
+    steps:
+      - name: Apply Labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTPUT: ${{ needs.classify.outputs.labels }}
+          NUMBER: ${{ needs.resolve.outputs.number }}
+        run: |
+          # Haiku's answer is untrusted, so only names that are existing labels get through.
+          existing=$(gh label list --repo "$GITHUB_REPOSITORY" --limit 200 --json name --jq '[.[].name]')
+          labels=$(jq -c --argjson existing "$existing" \
+            '[.labels[]? | strings | select(IN($existing[]))] | unique | .[:3]' <<< "$OUTPUT")
+          if [[ "$labels" == "[]" ]]; then
+            echo "::notice::No labels fit #$NUMBER"
+            exit 0
+          fi
+          jq -n --argjson labels "$labels" '{labels: $labels}' \
+            | gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" --input - > /dev/null
+          echo "::notice::Labeled #$NUMBER with $(jq -r 'join(", ")' <<< "$labels")"
 
   rewrite:
     name: Rewrite PR Title
@@ -559,7 +562,9 @@ jobs:
               core.warning(`Couldn't list the workflow runs for ${head_sha}: ${error.message}`);
               return;
             }
-            const failed = runs.filter((r) => r.name === 'Lint Metadata' && r.conclusion === 'failure');
+            // Check Metadata is the old name, which a caller that isn't renamed yet still runs under.
+            const names = ['Lint Metadata', 'Check Metadata'];
+            const failed = runs.filter((r) => names.includes(r.name) && r.conclusion === 'failure');
             if (failed.length === 0) {
               core.notice(`No failed Lint Metadata run for ${head_sha}, so nothing is re-run.`);
               return;
@@ -691,9 +696,6 @@ jobs:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: write # Write, update or delete the suggestion comment
       pull-requests: write # Raise the title
-    outputs:
-      # The raised title, when there is one.
-      title: ${{ steps.apply.outputs.title }}
     steps:
       - name: Apply Level
         id: apply
@@ -759,7 +761,6 @@ jobs:
               const title = level === 'major' ? `${current}${scope}!${rest}` : `${type}${scope}${rest}`;
               await github.rest.pulls.update({ owner, repo, pull_number: issue_number, title });
               core.notice(`Haiku reads a ${level} change, and the title declared a ${declared}: raised it to "${title}".`);
-              core.setOutput('title', title);
               await dropSuggestion();
             } else if (ranks[level] < ranks[declared]) {
               // Only fixed words: the levels and a type of TITLE_TYPES.

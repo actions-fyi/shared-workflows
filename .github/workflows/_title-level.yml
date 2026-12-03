@@ -16,9 +16,9 @@ name: Title Level
 # - From a patch to minor, by changing the type, which takes a judgement: whether the change is a
 #   feature or a refactor. Claude Haiku picks one of the minor types from the diff, the commits and
 #   the API changes, and the type is put in place of the old one; the scope and subject stay.
-# Then _title-labels.yml makes the type labels follow the new title, and the failed API Level jobs
-# of the run are re-run, which read the new title. Their second attempt doesn't start this again,
-# and neither does a re-run after a title edit, so a title edited by hand is never raised.
+# Then the failed API Level jobs of the run are re-run, which read the new title. Their second
+# attempt doesn't start this again, and neither does a re-run after a title edit, so a title edited
+# by hand is never raised.
 #
 # A title that isn't a Conventional Commits title is left to _pr-metadata.yml, which rewrites it
 # first. A title that changed since the check ran, or already declares enough, such as one the
@@ -39,8 +39,8 @@ name: Title Level
 #   actions: write        # resolve: read the run's verdicts; rerun: re-run the API Level jobs
 #   contents: read        # the egress firewall reads .github/egress-firewall.yaml
 #   id-token: write       # guard: log in to OpenBao
-#   issues: write         # guard: escalate a flag; labels: label
-#   pull-requests: write  # read the pull request; apply the title and labels
+#   issues: write         # guard: escalate a flag
+#   pull-requests: write  # read the pull request; apply the title
 # and pass the CLAUDE_CODE_OAUTH_TOKEN secret, and the Prompt Guard secrets PROMPT_GUARD_CLIENT_ID,
 # CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.
 on:
@@ -375,8 +375,6 @@ jobs:
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: write # Rewrite the title
-    outputs:
-      title: ${{ steps.apply.outputs.title }}
     steps:
       - name: Apply Title
         id: apply
@@ -416,21 +414,6 @@ jobs:
             }
             await github.rest.pulls.update({ owner, repo, pull_number, title });
             core.notice(`Raised the title from "${old}" to "${title}".`);
-            core.setOutput('title', title);
-
-  # The type labels follow the new title; see _title-labels.yml.
-  labels:
-    name: Labels
-    needs: [resolve, apply]
-    if: needs.apply.outputs.title != ''
-    permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
-      issues: write # Read the repository's labels; add and remove labels
-      pull-requests: write # Read the pull request; label it
-    uses: $/.github/workflows/_title-labels.yml
-    with:
-      pull-request: ${{ needs.resolve.outputs.number }}
-      title: ${{ needs.apply.outputs.title }}
 
   # The token's title edit starts no workflow, so the failed API Level jobs are re-run, alone: the
   # run's other jobs, such as failed tests, gain nothing from it. A run has one API Level job per

@@ -136,7 +136,8 @@ jobs:
               }
             }
 
-            const latest = latestOf(['Lint Metadata']);
+            // Check Metadata is the old name, which a caller that isn't renamed yet still runs under.
+            const latest = latestOf(['Lint Metadata', 'Check Metadata']);
             if (latest.length === 0) {
               core.notice(`No Lint Metadata run for ${head_sha}, so nothing is re-run.`);
               return;
