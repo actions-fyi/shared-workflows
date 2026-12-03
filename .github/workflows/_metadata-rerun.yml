@@ -89,10 +89,9 @@ jobs:
               core.warning(`Couldn't list the workflow runs for ${head_sha}: ${error.message}`);
               return;
             }
-            // Check Metadata is the old name, which a caller that isn't renamed yet still runs under.
             // Each workflow's latest run counts: an older one checked an older state of the pull
             // request.
-            const names = ['Lint Metadata', 'Check Metadata'];
+            const names = ['Lint Metadata'];
             const latest = new Map();
             for (const r of runs.filter((r) => names.includes(r.name))) {
               const seen = latest.get(r.workflow_id);
