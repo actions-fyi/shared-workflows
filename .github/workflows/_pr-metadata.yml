@@ -751,12 +751,13 @@ jobs:
               core.notice('Deleted the earlier suggestion of a lower level.');
             };
 
-            // Writes or updates the one suggestion comment, of fixed words only: the levels and a
-            // type of TITLE_TYPES.
+            // Writes or updates the one suggestion comment, of fixed words only: the levels, a type
+            // of TITLE_TYPES and !. The scope is the author's own text, so it is left out: a
+            // backtick in it would close the code span.
             const suggest = async (prefix, reason) => {
               const body = [
                 marker,
-                `The title declares a **${declared}** change, but Claude reads the changes as a **${level}** one, which \`${prefix}\` declares.`,
+                `The title declares a **${declared}** change, but Claude reads the changes as a **${level}** one, which a \`${prefix}\` title declares.`,
                 reason,
               ].join('\n\n');
               if (suggestion) {
@@ -773,7 +774,7 @@ jobs:
               // The diff isn't screened, so a pull request can steer Haiku's answer about itself.
               // Only an author with write access gets the title raised; anyone else, a suggestion.
               if (!['OWNER', 'MEMBER', 'COLLABORATOR'].includes(pr.author_association)) {
-                await suggest(raised, 'The title is left as it is, because the author has no write access to the repository. A maintainer can edit it if Claude is right.');
+                await suggest(level === 'major' ? `${current}!` : type, 'The title is left as it is, because the author has no write access to the repository. A maintainer can edit it if Claude is right.');
                 return;
               }
               const title = `${raised}${rest}`;
@@ -781,7 +782,7 @@ jobs:
               core.notice(`Haiku reads a ${level} change, and the title declared a ${declared}: raised it to "${title}".`);
               await dropSuggestion();
             } else if (ranks[level] < ranks[declared]) {
-              await suggest(`${type}${scope}`, 'The title is left as it is, since releasing more than needed does no harm. Edit it if Claude is right.');
+              await suggest(type, 'The title is left as it is, since releasing more than needed does no harm. Edit it if Claude is right.');
             } else {
               core.notice(`Haiku reads a ${level} change, as the title declares.`);
               await dropSuggestion();
