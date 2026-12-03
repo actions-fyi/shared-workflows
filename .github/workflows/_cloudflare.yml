@@ -236,7 +236,7 @@ jobs:
       # Caches ~/.npm for npm; see the top. Automatic caching stays off, so the cache input alone
       # decides. pnpm's store is cached by pnpm/action-setup.
       - name: Set Up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ needs.config.outputs.node-version }}
           node-version-file: ${{ needs.config.outputs.node-version-file }}
