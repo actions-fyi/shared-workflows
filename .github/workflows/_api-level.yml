@@ -75,89 +75,74 @@ jobs:
           pattern: ${{ inputs.levels }}
           path: ${{ runner.temp }}/api-levels
       # The title is read through the API: a re-run after a title edit keeps the event of the first
-      # attempt, whose title is the old one.
+      # attempt, whose title is the old one. Nothing from the repository runs here: the level files
+      # are the caller's api job's, and only their fixed words are accepted.
       - name: Check Title Level
         id: check
+        uses: actions/github-script@v9.0.0
         env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           MINOR_TYPES: ${{ inputs.minor-types }}
           SUBJECT: ${{ inputs.subject }}
-        run: |
-          shopt -s nullglob
-          rank() {
-            case "$1" in
-              patch) echo 0 ;;
-              minor) echo 1 ;;
-              major) echo 2 ;;
-            esac
-          }
-          read -r -a minor_types <<< "${MINOR_TYPES//,/ }"
-          for type in "${minor_types[@]}"; do
-            if [[ ! "$type" =~ ^[a-z]+$ ]]; then
-              echo "::error::The minor-types input must hold Conventional Commits types of lowercase letters."
-              exit 1
-            fi
-          done
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const ranks = { patch: 0, minor: 1, major: 2 };
+            const requires = { none: 'patch', compatible: 'minor', incompatible: 'major' };
 
-          files=("$RUNNER_TEMP"/api-levels/*/level)
-          if (( ${#files[@]} == 0 )); then
-            echo "::error::The api job handed on no API level matching $LEVELS."
-            exit 1
-          fi
-          required=patch
-          for file in "${files[@]}"; do
-            case "$(< "$file")" in
-              none) ;;
-              compatible) [[ "$required" == patch ]] && required=minor ;;
-              incompatible) required=major ;;
-              *)
-                echo "::error::$file holds no API level."
-                exit 1
-                ;;
-            esac
-          done
+            const minorTypes = process.env.MINOR_TYPES.split(/[\s,]+/).filter(Boolean);
+            if (!minorTypes.every((t) => /^[a-z]+$/.test(t))) {
+              core.setFailed('The minor-types input must hold Conventional Commits types of lowercase letters.');
+              return;
+            }
 
-          title="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .title)"
-          type=""
-          declared=patch
-          if [[ "$title" =~ ^([a-z]+)(\([^\)]+\))?(!)?:\ [^[:space:]] ]]; then
-            type="${BASH_REMATCH[1]}"
-            if [[ -n "${BASH_REMATCH[3]}" ]]; then
-              declared=major
-            elif [[ " ${minor_types[*]} " == *" $type "* ]]; then
-              declared=minor
-            fi
-          fi
+            const dir = path.join(process.env.RUNNER_TEMP, 'api-levels');
+            const files = fs.existsSync(dir)
+              ? fs.readdirSync(dir).map((d) => path.join(dir, d, 'level')).filter((f) => fs.existsSync(f))
+              : [];
+            if (files.length === 0) {
+              core.setFailed(`The api job handed on no API level matching ${process.env.LEVELS}.`);
+              return;
+            }
+            let required = 'patch';
+            for (const file of files) {
+              const level = requires[fs.readFileSync(file, 'utf8').trim()];
+              if (!level) {
+                core.setFailed(`${file} holds no API level.`);
+                return;
+              }
+              if (ranks[level] > ranks[required]) required = level;
+            }
 
-          # The verdict _title-level.yml reads to fix the title.
-          verdict="$RUNNER_TEMP/title-level"
-          mkdir -p "$verdict"
-          jq -n --arg required "$required" --arg declared "$declared" \
-            --args '{required: $required, declared: $declared, "minor-types": $ARGS.positional}' \
-            "${minor_types[@]}" > "$verdict/verdict.json"
+            const { data: pr } = await github.rest.pulls.get({
+              owner, repo, pull_number: context.payload.pull_request.number,
+            });
+            const match = /^([a-z]+)(\([^)]+\))?(!)?: \S/.exec(pr.title);
+            const type = match?.[1] ?? '';
+            const declared = !match ? 'patch' : match[3] ? 'major' : minorTypes.includes(type) ? 'minor' : 'patch';
 
-          {
-            echo "### Title Level"
-            echo
-            echo "| Required by the API | Declared by the title |"
-            echo "| --- | --- |"
-            echo "| $required | $declared |"
-          } >> "$GITHUB_STEP_SUMMARY"
+            // The verdict _title-level.yml reads to fix the title.
+            const verdict = path.join(process.env.RUNNER_TEMP, 'title-level');
+            fs.mkdirSync(verdict, { recursive: true });
+            fs.writeFileSync(path.join(verdict, 'verdict.json'),
+              JSON.stringify({ required, declared, 'minor-types': minorTypes }));
+            await core.summary
+              .addHeading('Title Level', 3)
+              .addTable([
+                [{ data: 'Required by the API', header: true }, { data: 'Declared by the title', header: true }],
+                [required, declared],
+              ])
+              .write();
 
-          message=""
-          if (( $(rank "$declared") < $(rank "$required") )); then
-            # Not a ${type:-...} default: bash reads a quote in it as the start of a string.
-            shown="$type"
-            [[ -z "$shown" ]] && shown="not a Conventional Commits title"
-            if [[ "$required" == major ]]; then
-              message="This pull request changes the exported $SUBJECT incompatibly, a major change, but its title ($shown) declares a $declared change. Add ! after the type or scope, or keep the API compatible. See the job summary of the API jobs for the changes."
-            else
-              message="This pull request adds to the exported $SUBJECT, a minor change, but its title ($shown) declares a patch. Use one of the types $(IFS=,; echo "${minor_types[*]}" | sed 's/,/, /g'), or ! for a major change. See the job summary of the API jobs for the changes."
-            fi
-            message+=" Where the repository has the PR Metadata workflow, the title is fixed and this job re-run; otherwise, re-run it after editing the title."
-          fi
-          echo "message=$message" >> "$GITHUB_OUTPUT"
+            if (ranks[declared] >= ranks[required]) return;
+            const shown = type || 'not a Conventional Commits title';
+            const subject = process.env.SUBJECT;
+            const message = (required === 'major'
+              ? `This pull request changes the exported ${subject} incompatibly, a major change, but its title (${shown}) declares a ${declared} change. Add ! after the type or scope, or keep the API compatible.`
+              : `This pull request adds to the exported ${subject}, a minor change, but its title (${shown}) declares a patch. Use one of the types ${minorTypes.join(', ')}, or ! for a major change.`)
+              + ' See the job summary of the API jobs for the changes. Where the repository has the PR Metadata workflow, the title is fixed and this job re-run; otherwise, re-run it after editing the title.';
+            core.setOutput('message', message);
       - name: Upload Verdict
         uses: actions/upload-artifact@v7.0.2
         with:

@@ -880,17 +880,20 @@ jobs:
       # request branched off: API added to the base branch since would count as removed.
       - name: Find Merge Base
         id: base
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          sha="$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" --jq .merge_base_commit.sha)"
-          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::The merge base of $HEAD_SHA and $BASE_SHA couldn't be found."
-            exit 1
-          fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { base, head } = context.payload.pull_request;
+            const { data } = await github.rest.repos.compareCommitsWithBasehead({
+              owner, repo, basehead: `${base.sha}...${head.sha}`, per_page: 1,
+            });
+            const sha = data.merge_base_commit?.sha ?? '';
+            if (!/^[0-9a-f]{40}$/.test(sha)) {
+              core.setFailed(`The merge base of ${head.sha} and ${base.sha} couldn't be found.`);
+              return;
+            }
+            core.setOutput('sha', sha);
       - name: Checkout Pull Request
         uses: actions/checkout@v7.0.1
         with:
