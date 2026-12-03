@@ -7,8 +7,9 @@ name: PR Metadata
 #
 # A title edit starts no run of Lint Metadata, so the same listener also follows Relay Title Edit,
 # title-edit.yml, which runs on edited pull requests, where the rerun job re-runs Lint Metadata when
-# the title changed; see _metadata-rerun.yml. Each job runs only on its own workflows' runs, and the
-# rerun job gets no secrets.
+# the title changed; see _metadata-rerun.yml. The labels job makes the type labels follow the
+# edited title; see _title-labels.yml. Each job runs only on its own workflows' runs, and the rerun
+# and labels jobs get no secrets.
 on:
   workflow_run:
     workflows: ["Lint Metadata", "Check Metadata", "Relay Title Edit"]
@@ -51,3 +52,18 @@ jobs:
       actions: write # Read the relay run's jobs; re-run the Lint Metadata runs
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
     uses: $/.github/workflows/_metadata-rerun.yml
+
+  labels:
+    name: Labels
+    # Not in a fork: nothing there listens for the relay's runs.
+    if: >-
+      github.repository_owner == 'actions-fyi'
+      && github.event.workflow_run.name == 'Relay Title Edit'
+    # A low-trust trigger: the labels job needs no cache.
+    cache-mode: none
+    # What the labels job of _title-labels.yml declares; a called job can't get more.
+    permissions:
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      issues: write # Read the repository's labels; add and remove labels
+      pull-requests: write # Read the pull request; label it
+    uses: $/.github/workflows/_title-labels.yml
