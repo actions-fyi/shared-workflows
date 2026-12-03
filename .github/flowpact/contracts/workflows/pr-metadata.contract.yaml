@@ -11,6 +11,8 @@ interface:
   inputs: {}
   outputs: {}
 calls:
+  - job: labels
+    uses: .github/workflows/_title-labels.yml
   - job: metadata
     uses: .github/workflows/_pr-metadata.yml
     secrets:
