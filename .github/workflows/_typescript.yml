@@ -566,8 +566,11 @@ jobs:
           [[ "$shown" == "." || -z "$shown" ]] && shown="the repository's root"
           if ! published "$old"; then
             level=compatible
-            printf '#### `%s`: %s\n\nThe package is published for the first time, so all of its API is added.\n' \
-              "$shown" "$level" > "$out/report.md"
+            {
+              echo "#### \`$shown\`: $level"
+              echo
+              echo "The package is published for the first time, so all of its API is added."
+            } > "$out/report.md"
           elif ! semver-checks compare --format json "$old" "$new" > "$RUNNER_TEMP/semver-checks.json" \
               2> "$RUNNER_TEMP/semver-checks.err"; then
             level=none
