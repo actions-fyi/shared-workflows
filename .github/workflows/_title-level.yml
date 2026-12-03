@@ -39,8 +39,8 @@ name: Title Level
 #   actions: write        # resolve: read the run's verdicts; rerun: re-run the API Level jobs
 #   contents: read        # the egress firewall reads .github/egress-firewall.yaml
 #   id-token: write       # guard: log in to OpenBao
-#   issues: write         # guard: escalate a flag
-#   pull-requests: write  # read the pull request; apply the title
+#   issues: write         # guard: escalate a flag; labels: add and remove labels
+#   pull-requests: write  # read the pull request; apply the title; labels: label it
 # and pass the CLAUDE_CODE_OAUTH_TOKEN secret, and the Prompt Guard secrets PROMPT_GUARD_CLIENT_ID,
 # CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.
 on:
@@ -454,3 +454,18 @@ jobs:
                 core.warning(`Couldn't re-run ${job.name} of ${run.html_url}: ${error.message}`);
               }
             }
+
+  # The title was changed with the job's token, whose edit starts no Relay Title Edit run, so the
+  # type labels are made to follow it here; see _title-labels.yml. It reads the title through the
+  # API and runs no agent.
+  labels:
+    name: Labels
+    needs: [resolve, apply]
+    if: ${{ !cancelled() && needs.apply.result == 'success' }}
+    permissions:
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      issues: write # Read the repository's labels; add and remove labels
+      pull-requests: write # Read the pull request; label it
+    uses: $/.github/workflows/_title-labels.yml
+    with:
+      pull-request: ${{ needs.resolve.outputs.number }}
