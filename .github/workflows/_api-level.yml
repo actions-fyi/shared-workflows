@@ -60,8 +60,10 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04-firewall
     timeout-minutes: 5
+    # Per commit, as the jobs of _go.yml and _typescript.yml: a re-run after a title edit replaces
+    # the attempt of the same commit, and a late job of an older push can't cancel a newer one.
     concurrency:
-      group: api-level-${{ github.ref }}-${{ inputs.verdict }}
+      group: api-level-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.verdict }}
       cancel-in-progress: true
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
