@@ -84,9 +84,6 @@ on:
     secrets:
       LLM_API_KEY:
         required: false
-      # No longer used; declared so callers that still pass it don't fail. Remove it once they don't.
-      CLAUDE_CODE_OAUTH_TOKEN:
-        required: false
       PROMPT_GUARD_CLIENT_ID:
         required: false
       CF_ACCESS_CLIENT_ID:
@@ -154,7 +151,8 @@ jobs:
           API_FORMAT: ${{ inputs.api-format || 'anthropic' }}
           BASE_URL: ${{ inputs.base-url }}
           MODEL: ${{ inputs.model || env.DEFAULT_MODEL }}
-          STRUCTURED_OUTPUT: ${{ inputs.structured-output || 'true' }}
+          # Only false turns the schema off; empty means true.
+          STRUCTURED_OUTPUT: ${{ inputs.structured-output == 'false' && 'false' || 'true' }}
         with:
           script: |
             const { owner, repo } = context.repo;
