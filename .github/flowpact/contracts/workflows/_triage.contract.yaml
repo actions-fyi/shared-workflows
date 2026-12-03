@@ -19,6 +19,26 @@ interface:
       required: false
       default: ''
       description: The endpoint's base URL, https only. Empty means https://api.anthropic.com for anthropic, and https://api.openai.com/v1 for openai.
+    federation-organization-id:
+      type: string
+      required: false
+      default: ''
+      description: The Anthropic organization's ID, a UUID. Required with federation-rule-id.
+    federation-rule-id:
+      type: string
+      required: false
+      default: ''
+      description: The Anthropic federation rule (fdrl_...) to exchange the job's GitHub OIDC token with, instead of LLM_API_KEY. Empty means LLM_API_KEY. Only for api-format anthropic.
+    federation-service-account-id:
+      type: string
+      required: false
+      default: ''
+      description: The service account (svac_...) the token acts as. Empty leaves it to the rule.
+    federation-workspace-id:
+      type: string
+      required: false
+      default: ''
+      description: The workspace (wrkspc_...) the token is for. Empty leaves it to the rule, which then must cover a single workspace.
     model:
       type: string
       required: false
@@ -59,5 +79,9 @@ consumers:
     passes:
       - api-format
       - base-url
+      - federation-organization-id
+      - federation-rule-id
+      - federation-service-account-id
+      - federation-workspace-id
       - model
     reads: []

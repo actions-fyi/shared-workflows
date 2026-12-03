@@ -16,6 +16,10 @@ calls:
     with:
       api-format: ${{ vars.LLM_API_FORMAT }}
       base-url: ${{ vars.LLM_BASE_URL }}
+      federation-organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      federation-service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      federation-workspace-id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
       model: ${{ vars.LLM_MODEL }}
     secrets:
       CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
