@@ -1147,7 +1147,9 @@ jobs:
           path: |
             ${{ runner.temp }}/go-api/level
             ${{ runner.temp }}/go-api/report.md
-          retention-days: 1
+          # API Level re-runs alone after a title edit, which may come long after the push,
+          # and reads these again.
+          retention-days: 90
           if-no-files-found: error
           overwrite: true
 

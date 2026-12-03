@@ -205,7 +205,12 @@ jobs:
             const schema = {
               type: 'object',
               properties: {
-                labels: { type: 'array', items: { type: 'string', enum: labels.map((l) => l.name) } },
+                // An empty enum is no valid schema: without labels, any string, which the filter
+                // below drops.
+                labels: {
+                  type: 'array',
+                  items: labels.length > 0 ? { type: 'string', enum: labels.map((l) => l.name) } : { type: 'string' },
+                },
                 // An empty string for no type.
                 type: { type: 'string', enum: [...types.map((t) => t.name), ''] },
               },

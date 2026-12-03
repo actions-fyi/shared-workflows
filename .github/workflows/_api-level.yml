@@ -102,7 +102,9 @@ jobs:
               ? fs.readdirSync(dir).map((d) => path.join(dir, d, 'level')).filter((f) => fs.existsSync(f))
               : [];
             if (files.length === 0) {
-              core.setFailed(`The api job handed on no API level matching ${process.env.LEVELS}.`);
+              core.setFailed(Number(process.env.GITHUB_RUN_ATTEMPT) > 1
+                ? `The API levels of this run's first attempt (${process.env.LEVELS}) are gone, as artifacts expire. Push a commit to compare the API again.`
+                : `The api job handed on no API level matching ${process.env.LEVELS}.`);
               return;
             }
             let required = 'patch';
