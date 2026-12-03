@@ -15,15 +15,15 @@ name: PR Metadata
 #   pull request's Lint Metadata runs, so that check sees the new title;
 # - writes its description, if it is empty. Later pushes rewrite it, until someone edits it; from
 #   then on it is theirs;
-# - reviews the level a valid title declares, on every push: major for !, minor for a type of
-#   MINOR_TYPES, patch for every other type. The checks of _go.yml, _typescript.yml and flowpact
-#   only see what an API or an interface shows; a change of behaviour, or a break that keeps the
-#   signatures, needs a reader. Haiku answers a level, the type that describes the change, and how
+# - reviews the level a valid title declares, once: on the pull request's first run, the first run
+#   of Lint Metadata for its head branch; later pushes don't review it again. ! declares major, a
+#   type of MINOR_TYPES minor, and every other type a patch. The checks of _go.yml,
+#   _typescript.yml and flowpact only see what an API or an interface shows; a change of
+#   behaviour, or a break that keeps the signatures, needs a reader. Haiku answers a level, the type that describes the change, and how
 #   sure it is, in fixed words only. When it is sure and the title declares less, the title is
 #   raised: ! is added for a major change, and Haiku's type, feat or refactor, put in for a minor
 #   one. When it is sure and the title declares more, a comment suggests the lower level and the
-#   title stays: an extra release is cheap, and the author may know better. The comment is updated
-#   by later pushes, and deleted once the title and Haiku agree.
+#   title stays: an extra release is cheap, and the author may know better.
 # Then _title-labels.yml applies the suggested labels together with the type labels the final title
 # implies, such as feature for feat and breaking for !, which win over Haiku's, and removes the
 # type labels it doesn't imply. Title edits by hand reach it through the listener's run of Relay
@@ -108,6 +108,7 @@ jobs:
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: read # Find the pull request and read its metadata
+      actions: read # Find the pull request's earlier runs, for its first run
     outputs:
       number: ${{ steps.resolve.outputs.number }}
       head-sha: ${{ steps.resolve.outputs.head-sha }}
@@ -118,6 +119,8 @@ jobs:
       unlabeled: ${{ steps.resolve.outputs.unlabeled }}
       # The title as found, so the apply-level job can tell whether it changed since.
       title: ${{ steps.resolve.outputs.title }}
+      # true on the pull request's first run, the only one whose title level is reviewed.
+      first-run: ${{ steps.resolve.outputs.first-run }}
     steps:
       # workflow_run.pull_requests is empty for fork pull requests, so the pull request is found by
       # its head. A head SHA alone can match several pull requests, so the head repository and
@@ -184,12 +187,24 @@ jobs:
             core.setOutput('unlabeled', String(pr.labels.length === 0));
             core.setOutput('title', pr.title);
 
-  # The one snapshot of the pull request that the guard screens and every Claude job reads. Every
-  # resolved pull request needs one: an invalid title is rewritten, and a valid one's level reviewed.
+            // The pull request's first run: no earlier run of this workflow for its head. Later
+            // pushes don't review the level again.
+            const earlier = (await github.paginate(github.rest.actions.listWorkflowRuns, {
+              owner, repo, workflow_id: run.workflow_id, event: 'pull_request',
+              branch: run.head_branch, per_page: 100,
+            })).filter((r) => r.id < run.id
+              && r.head_repository?.full_name === run.head_repository?.full_name);
+            core.setOutput('first-run', String(earlier.length === 0));
+
+  # The one snapshot of the pull request that the guard screens and every Claude job reads.
   collect:
     name: Collect Pull Request
     needs: resolve
-    if: needs.resolve.outputs.number != ''
+    if: >-
+      needs.resolve.outputs.unlabeled == 'true'
+      || needs.resolve.outputs.title-valid == 'false'
+      || needs.resolve.outputs.write-description == 'true'
+      || (needs.resolve.outputs.first-run == 'true' && needs.resolve.outputs.title-valid == 'true')
     runs-on: ubuntu-24.04-firewall
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
@@ -555,7 +570,10 @@ jobs:
   review-level:
     name: Review Title Level
     needs: [resolve, guard]
-    if: needs.resolve.outputs.title-valid == 'true' && needs.guard.outputs.verdict == 'clean'
+    if: >-
+      needs.resolve.outputs.first-run == 'true'
+      && needs.resolve.outputs.title-valid == 'true'
+      && needs.guard.outputs.verdict == 'clean'
     runs-on: ubuntu-24.04-firewall
     timeout-minutes: 10
     # Advisory: without an answer, the title stays as it is.
