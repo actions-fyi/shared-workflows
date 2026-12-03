@@ -36,6 +36,18 @@ calls:
     needs:
       - collect
       - resolve
+  - job: labels
+    uses: .github/workflows/_title-labels.yml
+    with:
+      labels: ${{ needs.classify.outputs.labels }}
+      pull-request: ${{ needs.resolve.outputs.number }}
+      title: ${{ needs.apply-title.outputs.applied == 'true' && needs.rewrite.outputs.title || '' }}
+    needs:
+      - apply-level
+      - apply-title
+      - classify
+      - resolve
+      - rewrite
   - job: screen-description
     uses: .github/workflows/_screen.yml
     with:

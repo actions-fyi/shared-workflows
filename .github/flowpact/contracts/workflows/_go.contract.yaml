@@ -24,6 +24,11 @@ interface:
       required: false
       default: true
       description: Whether to run golangci-lint on each module, in Go mode.
+    minor-types:
+      type: string
+      required: false
+      default: feat refactor
+      description: The Conventional Commits types that declare a minor change, separated by spaces or commas. ! after the type or scope declares a major change, and every other type a patch.
     task:
       type: string
       required: false
@@ -35,6 +40,17 @@ interface:
       default: .
       description: "The directory to check, relative to the repository's root: the one that holds go.work, the Taskfile, or the modules, at any depth below it."
   outputs: {}
+calls:
+  - job: api-level
+    uses: .github/workflows/_api-level.yml
+    with:
+      levels: api-level.go.${{ needs.project.outputs.slug }}.*
+      minor-types: ${{ inputs.minor-types }}
+      subject: Go API
+      verdict: title-level.go.${{ needs.project.outputs.slug }}
+    needs:
+      - api
+      - project
 consumers:
   - from: .github/workflows/go.yml
     job: fixture

@@ -4,14 +4,14 @@ name: Report Coverage
 # _coverage.yml isn't tested by it: the change runs once it's merged.
 #
 # A workflow_run trigger matches workflows by name, not by file. Test is typescript.yml of
-# actions-fyi/.github, on pushes to the default branch, and this repository's own typescript.yml.
-# Test TypeScript is the org ruleset workflow, on pull requests. The check of another language
-# joins the list under its own name; nothing else changes for it.
+# actions-fyi/.github, on pushes to the default branch. Test TypeScript and Test Go are the org
+# ruleset workflows, on pull requests, and this repository's own typescript.yml and go.yml. The
+# check of another language joins the list under its own name; nothing else changes for it.
 #
 # This repository's custom property coverage-providers is empty, so nothing is reported here.
 on:
   workflow_run:
-    workflows: ["Test", "Test TypeScript"]
+    workflows: ["Test", "Test TypeScript", "Test Go"]
     types: [completed]
 
 permissions: {}
