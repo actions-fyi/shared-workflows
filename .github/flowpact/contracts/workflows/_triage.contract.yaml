@@ -8,39 +8,14 @@ name: Triage
 triggers:
   - workflow_call
 interface:
-  inputs:
-    api-format:
-      type: string
-      required: false
-      default: ''
-      description: 'The API the endpoint speaks: anthropic (Messages API) or openai (Chat Completions). Empty means anthropic.'
-    base-url:
-      type: string
-      required: false
-      default: ''
-      description: The endpoint's base URL, https only. Empty means https://api.anthropic.com for anthropic, and https://api.openai.com/v1 for openai.
-    model:
-      type: string
-      required: false
-      default: ''
-      description: The model to call. Empty means claude-haiku-5-5.
-    structured-output:
-      type: string
-      required: false
-      default: ''
-      description: Whether the request carries the answer's JSON schema. Empty means true; false for an endpoint that rejects it.
-    type-labels:
-      type: string
-      required: false
-      default: ''
-      description: The label of each issue type, one per line, as Type=label, with the type named as the organization spells it. Empty means Bug=bug and Feature=feature; none keeps no labels in step with the type. GitHub links no label to a type, so this is configuration.
+  inputs: {}
   secrets:
     CF_ACCESS_CLIENT_ID:
       required: false
     CF_ACCESS_CLIENT_SECRET:
       required: false
-    LLM_API_KEY:
-      required: false
+    CLAUDE_CODE_OAUTH_TOKEN:
+      required: true
     PROMPT_GUARD_CLIENT_ID:
       required: false
   outputs: {}
@@ -56,8 +31,5 @@ calls:
 consumers:
   - from: .github/workflows/auto-label.yml
     job: triage
-    passes:
-      - api-format
-      - base-url
-      - model
+    passes: []
     reads: []

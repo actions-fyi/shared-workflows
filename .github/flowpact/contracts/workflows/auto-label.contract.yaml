@@ -13,13 +13,9 @@ interface:
 calls:
   - job: triage
     uses: .github/workflows/_triage.yml
-    with:
-      api-format: ${{ vars.LLM_API_FORMAT }}
-      base-url: ${{ vars.LLM_BASE_URL }}
-      model: ${{ vars.LLM_MODEL }}
     secrets:
       CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
       CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       PROMPT_GUARD_CLIENT_ID: ${{ secrets.PROMPT_GUARD_CLIENT_ID }}
 consumers: []
