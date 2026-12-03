@@ -2,8 +2,9 @@ name: Triage
 # A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows and holds
 # the issue triage that used to be auto-label.yml of actions-fyi/.github. It runs as part of the
 # caller's run, in the target repository's context: the caller's event, token and secrets. The
-# caller runs it on opened issues and passes the LLM_API_KEY secret, and the Prompt Guard secrets
-# PROMPT_GUARD_CLIENT_ID, CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.
+# caller runs it on opened issues and passes the LLM_API_KEY secret, without which the classify job
+# fails, and the Prompt Guard secrets PROMPT_GUARD_CLIENT_ID, CF_ACCESS_CLIENT_ID and
+# CF_ACCESS_CLIENT_SECRET.
 #
 # Anyone can open an issue, so the guard job screens its title and body with Prompt Guard before a
 # model reads them, and the model only classifies a text Prompt Guard judged clean. Prompt Guard is
@@ -157,8 +158,9 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const env = process.env;
+            // A missing key is a setup error, not a quiet skip: issues would stop being labeled.
             if (!env.LLM_API_KEY) {
-              core.warning('No LLM_API_KEY secret, so the issue isn\'t classified.');
+              core.setFailed('No LLM_API_KEY secret, so the issue isn\'t classified. Pass the model\'s API key as LLM_API_KEY.');
               return;
             }
             const format = env.API_FORMAT.trim();
