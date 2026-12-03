@@ -402,11 +402,12 @@ jobs:
     if: needs.project.outputs.check == 'true'
     runs-on: ubuntu-24.04-firewall
     timeout-minutes: 30
-    # github.ref is refs/pull/<number>/merge for a pull request and a unique
-    # refs/heads/gh-readonly-queue/<base>/pr-<number>-<sha> for each merge group entry, so the two
-    # never share a group, and only a pull request's own earlier run is cancelled.
+    # The group holds the commit, so only a job of the same commit is cancelled, such as an attempt
+    # a re-run replaces. Keyed on the ref alone, a job of an older push that started late, behind a
+    # queue, cancelled the newer push's job. Older pushes' runs are the caller's to cancel, with a
+    # workflow-level concurrency group, as go.yml and typescript.yml of this repository do.
     concurrency:
-      group: go-check-${{ github.ref }}-${{ inputs.working-directory }}-${{ matrix.directory }}
+      group: go-check-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}-${{ matrix.directory }}
       cancel-in-progress: true
     permissions:
       contents: read # Check the repository out
@@ -717,7 +718,7 @@ jobs:
     runs-on: ubuntu-24.04-firewall
     timeout-minutes: 20
     concurrency:
-      group: go-lint-${{ github.ref }}-${{ inputs.working-directory }}-${{ matrix.directory }}
+      group: go-lint-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}-${{ matrix.directory }}
       cancel-in-progress: true
     permissions:
       contents: read # Check the repository out
@@ -865,7 +866,7 @@ jobs:
     runs-on: ubuntu-24.04-firewall
     timeout-minutes: 20
     concurrency:
-      group: go-api-${{ github.ref }}-${{ inputs.working-directory }}-${{ matrix.directory }}
+      group: go-api-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}-${{ matrix.directory }}
       cancel-in-progress: true
     permissions:
       contents: read # Find the merge base, and check out the pull request and the merge base

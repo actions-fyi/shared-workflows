@@ -19,6 +19,13 @@ on:
 
 permissions: {}
 
+# A newer push to a pull request cancels the whole run of the previous one when it starts, before
+# that run's later jobs could start; the jobs of _typescript.yml cancel only jobs of their own commit.
+# Every other run gets a group of its own, so a merge group's run is never cancelled.
+concurrency:
+  group: test-typescript-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   no-package:
     name: No Package
