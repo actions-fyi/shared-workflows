@@ -2,9 +2,9 @@ name: Triage
 # A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows and holds
 # the issue triage that used to be auto-label.yml of actions-fyi/.github. It runs as part of the
 # caller's run, in the target repository's context: the caller's event, token and secrets. The
-# caller runs it on opened issues and passes the LLM_API_KEY secret, without which the classify job
-# fails, and the Prompt Guard secrets PROMPT_GUARD_CLIENT_ID, CF_ACCESS_CLIENT_ID and
-# CF_ACCESS_CLIENT_SECRET.
+# caller runs it on opened issues and passes the Prompt Guard secrets PROMPT_GUARD_CLIENT_ID,
+# CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET, and either the LLM_API_KEY secret or the
+# federation inputs below; without either, the classify job fails.
 #
 # Anyone can open an issue, so the guard job screens its title and body with Prompt Guard before a
 # model reads them, and the model only classifies a text Prompt Guard judged clean. Prompt Guard is
@@ -18,6 +18,12 @@ name: Triage
 # - api-format openai sends a Chat Completions request to <base-url>/chat/completions, with the key
 #   as a bearer token: OpenAI's API, and the many providers and gateways compatible with it. Their
 #   base URL usually ends in /v1.
+# With federation-rule-id and federation-organization-id set, the anthropic format needs no key: the
+# classify job gets a GitHub OIDC token for the audience https://api.anthropic.com and exchanges it
+# at <base-url>/v1/oauth/token for a short-lived access token, which it sends as a bearer token
+# (Anthropic's workload identity federation). The IDs aren't secrets, so a caller can pass
+# organization variables; the federation rule in the Claude Console decides which runs get a
+# token. With the rule set, LLM_API_KEY isn't used.
 # With structured-output true, the request carries the answer's JSON schema: output_config.format
 # for anthropic, response_format for openai. An endpoint that rejects it takes structured-output
 # false; the prompt asks for the same JSON either way. An empty input takes the default its
@@ -40,7 +46,7 @@ name: Triage
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
 #   contents: read       # classify, apply: the egress firewall reads .github/egress-firewall.yaml
-#   id-token: write      # guard: log in to OpenBao
+#   id-token: write      # guard: log in to OpenBao; classify: workload identity federation
 #   issues: write        # guard: escalate a flagged issue; classify: read the labels and issue
 #                        # types; apply: label the issue and set its type
 #   pull-requests: write # guard: declared by Prompt Guard's shared workflow, unused on issues
@@ -82,6 +88,31 @@ on:
         type: string
         required: false
         default: ""
+      federation-rule-id:
+        description: >-
+          The Anthropic federation rule (fdrl_...) to exchange the job's GitHub OIDC token with,
+          instead of LLM_API_KEY. Empty means LLM_API_KEY. Only for api-format anthropic.
+        type: string
+        required: false
+        default: ""
+      federation-organization-id:
+        description: The Anthropic organization's ID, a UUID. Required with federation-rule-id.
+        type: string
+        required: false
+        default: ""
+      federation-service-account-id:
+        description: >-
+          The service account (svac_...) the token acts as. Empty leaves it to the rule.
+        type: string
+        required: false
+        default: ""
+      federation-workspace-id:
+        description: >-
+          The workspace (wrkspc_...) the token is for. Empty leaves it to the rule, which then must
+          cover a single workspace.
+        type: string
+        required: false
+        default: ""
     secrets:
       LLM_API_KEY:
         required: false
@@ -101,6 +132,9 @@ env:
     Feature=feature
   # The Messages API version of the anthropic format.
   ANTHROPIC_VERSION: "2026-10-21"
+  # The audience of the GitHub OIDC token for workload identity federation: Anthropic's default,
+  # which the federation rule may require.
+  FEDERATION_AUDIENCE: https://api.anthropic.com
   # The issue body the model reads is cut to this many characters.
   MAX_BODY_CHARS: 20000
   MAX_LABELS: 3
@@ -136,9 +170,11 @@ jobs:
     concurrency:
       group: auto-label-${{ github.event.issue.number }}
     # The model reads untrusted text, so this job can only read, and holds no secret but the API
-    # key. It hands back names, which it and the apply job check before anything uses them.
+    # key or the federated access token, which go only into request headers. It hands back names,
+    # which it and the apply job check before anything uses them.
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      id-token: write # Get a GitHub OIDC token for workload identity federation
       issues: read # Read the repository's labels and issue types
     outputs:
       # {labels, type}, checked: the repository's labels and one of its issue types.
@@ -154,18 +190,38 @@ jobs:
           MODEL: ${{ inputs.model || env.DEFAULT_MODEL }}
           # Only false turns the schema off; empty means true.
           STRUCTURED_OUTPUT: ${{ inputs.structured-output == 'false' && 'false' || 'true' }}
+          FEDERATION_RULE_ID: ${{ inputs.federation-rule-id }}
+          FEDERATION_ORGANIZATION_ID: ${{ inputs.federation-organization-id }}
+          FEDERATION_SERVICE_ACCOUNT_ID: ${{ inputs.federation-service-account-id }}
+          FEDERATION_WORKSPACE_ID: ${{ inputs.federation-workspace-id }}
         with:
           script: |
             const { owner, repo } = context.repo;
             const env = process.env;
-            // A missing key is a setup error, not a quiet skip: issues would stop being labeled.
-            if (!env.LLM_API_KEY) {
-              core.setFailed('No LLM_API_KEY secret, so the issue isn\'t classified. Pass the model\'s API key as LLM_API_KEY.');
-              return;
-            }
             const format = env.API_FORMAT.trim();
             if (!['anthropic', 'openai'].includes(format)) {
               core.setFailed(`api-format must be anthropic or openai, not "${format}".`);
+              return;
+            }
+            // A missing credential is a setup error, not a quiet skip: issues would stop being
+            // labeled.
+            const federation = {
+              rule: env.FEDERATION_RULE_ID.trim(),
+              organization: env.FEDERATION_ORGANIZATION_ID.trim(),
+              serviceAccount: env.FEDERATION_SERVICE_ACCOUNT_ID.trim(),
+              workspace: env.FEDERATION_WORKSPACE_ID.trim(),
+            };
+            if (federation.rule) {
+              if (format !== 'anthropic') {
+                core.setFailed('federation-rule-id works only with api-format anthropic.');
+                return;
+              }
+              if (!federation.organization) {
+                core.setFailed('federation-rule-id needs federation-organization-id.');
+                return;
+              }
+            } else if (!env.LLM_API_KEY) {
+              core.setFailed('No LLM_API_KEY secret and no federation-rule-id, so the issue isn\'t classified. Pass the model\'s API key as LLM_API_KEY, or the federation inputs.');
               return;
             }
             const base = (env.BASE_URL.trim()
@@ -239,10 +295,67 @@ jobs:
             ].join('\n');
             const user = `BEGIN\nTitle: ${issue.title}\n\n${body}\nEND`;
 
+            // Posts JSON, retried on rate limits, server errors and network failures. Returns the
+            // answer, or undefined after a warning.
+            const post = async (url, headers, body) => {
+              for (let attempt = 1; ; attempt++) {
+                let retry = false;
+                try {
+                  const res = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json', ...headers },
+                    body: JSON.stringify(body),
+                    signal: AbortSignal.timeout(120000),
+                  });
+                  if (res.ok) return await res.json();
+                  // The error's type, not its message, which may echo the request.
+                  const error = await res.json().catch(() => ({}));
+                  const kind = error?.error?.type ?? error?.error?.code ?? '';
+                  retry = res.status === 429 || res.status >= 500;
+                  core.warning(`${url} answered ${res.status}${kind ? ` (${kind})` : ''}.`);
+                } catch (error) {
+                  retry = true;
+                  core.warning(`${url} couldn't be reached: ${error.name}.`);
+                }
+                if (!retry || attempt === 3) return undefined;
+                await new Promise((resolve) => setTimeout(resolve, 5000 * attempt));
+              }
+            };
+
+            // The anthropic format's credential: the key, or an access token federated from the
+            // job's GitHub OIDC token, fetched just before the call so it can't expire first.
+            let credential = { 'x-api-key': env.LLM_API_KEY };
+            if (federation.rule) {
+              let assertion;
+              try {
+                assertion = await core.getIDToken(env.FEDERATION_AUDIENCE);
+              } catch (error) {
+                core.setFailed(`Couldn't get a GitHub OIDC token; the calling job must grant id-token: write. ${error.message}`);
+                return;
+              }
+              const grant = await post(`${base}/v1/oauth/token`, {}, {
+                grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                assertion,
+                federation_rule_id: federation.rule,
+                organization_id: federation.organization,
+                ...(federation.serviceAccount ? { service_account_id: federation.serviceAccount } : {}),
+                ...(federation.workspace ? { workspace_id: federation.workspace } : {}),
+              });
+              const token = grant?.access_token;
+              if (typeof token !== 'string' || token === '') {
+                // A denial is a setup error. Its reason is on the Claude Console's workload
+                // identity page, under authentication history.
+                core.setFailed('The workload identity federation exchange gave no access token, so the issue isn\'t classified. The Claude Console\'s workload identity history says why.');
+                return;
+              }
+              core.setSecret(token);
+              credential = { authorization: `Bearer ${token}` };
+            }
+
             let url, headers, request;
             if (format === 'anthropic') {
               url = `${base}/v1/messages`;
-              headers = { 'x-api-key': env.LLM_API_KEY, 'anthropic-version': env.ANTHROPIC_VERSION };
+              headers = { ...credential, 'anthropic-version': env.ANTHROPIC_VERSION };
               request = {
                 model: env.MODEL, max_tokens: 4096, system,
                 messages: [{ role: 'user', content: user }],
@@ -260,35 +373,10 @@ jobs:
               };
             }
 
-            // Retried on rate limits, server errors and network failures.
-            let response;
-            for (let attempt = 1; ; attempt++) {
-              let retry = false;
-              try {
-                const res = await fetch(url, {
-                  method: 'POST',
-                  headers: { 'content-type': 'application/json', ...headers },
-                  body: JSON.stringify(request),
-                  signal: AbortSignal.timeout(120000),
-                });
-                if (res.ok) {
-                  response = await res.json();
-                  break;
-                }
-                // The error's type, not its message, which may echo the request.
-                const error = await res.json().catch(() => ({}));
-                const kind = error?.error?.type ?? error?.error?.code ?? '';
-                retry = res.status === 429 || res.status >= 500;
-                core.warning(`${url} answered ${res.status}${kind ? ` (${kind})` : ''}.`);
-              } catch (error) {
-                retry = true;
-                core.warning(`${url} couldn't be reached: ${error.name}.`);
-              }
-              if (!retry || attempt === 3) {
-                core.warning('The model gave no answer, so the issue isn\'t classified.');
-                return;
-              }
-              await new Promise((resolve) => setTimeout(resolve, 5000 * attempt));
+            const response = await post(url, headers, request);
+            if (response === undefined) {
+              core.warning('The model gave no answer, so the issue isn\'t classified.');
+              return;
             }
 
             let text = '';
