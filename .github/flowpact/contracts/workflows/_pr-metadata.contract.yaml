@@ -43,6 +43,7 @@ calls:
       pull-request: ${{ needs.resolve.outputs.number }}
       title: ${{ needs.apply-title.outputs.applied == 'true' && needs.rewrite.outputs.title || '' }}
     needs:
+      - apply-level
       - apply-title
       - classify
       - resolve

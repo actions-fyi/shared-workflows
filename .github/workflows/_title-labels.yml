@@ -1,8 +1,9 @@
 name: Title Labels
 # A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
-# releases it under immutable tags. _pr-metadata.yml calls it with `$/`, and the PR Metadata
-# listener calls it on runs of Relay Title Edit; both are workflow_run listeners, so inside it
-# github.event is the workflow_run payload, and the token is the base repository's.
+# releases it under immutable tags. _pr-metadata.yml and _title-level.yml call it with `$/`, and
+# the PR Metadata listener calls it on runs of Relay Title Edit; all run under workflow_run
+# listeners, so inside it github.event is the workflow_run payload, and the token is the base
+# repository's.
 #
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #

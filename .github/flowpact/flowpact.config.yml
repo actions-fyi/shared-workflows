@@ -8,3 +8,14 @@ impact:
   # a _ prefix, which this repository has none of. Impact settings are read from the base branch,
   # so a change here applies once it's merged.
   publish: [.github/workflows/_*.yml]
+
+# The keys of the runtime-computed matrices, so flowpact checks every matrix.* read of these jobs
+# instead of reporting them as unverifiable (FP403). _go.yml's project job builds one matrix for
+# its check, lint and api jobs, with these keys in every entry; see its Find Modules step.
+matrixShapes:
+  .github/workflows/_go.yml#check:
+    keys: [name, directory, modules, workspace, version-file, task-tool]
+  .github/workflows/_go.yml#lint:
+    keys: [name, directory, modules, workspace, version-file, task-tool]
+  .github/workflows/_go.yml#api:
+    keys: [name, directory, modules, workspace, version-file, task-tool]

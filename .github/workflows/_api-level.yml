@@ -1,0 +1,166 @@
+name: API Level
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags. The API checks of _go.yml and _typescript.yml call it as their
+# sibling with `uses: $/.github/workflows/_api-level.yml`, after their api job, in the pull
+# request's run; it runs in the caller's context: its event and token.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# Compares a pull request's title with the level of its change to the exported API, which the
+# caller's api job hands on as artifacts matching the levels input, each holding a file level with
+# none, compatible or incompatible, and fails when the title declares less:
+# - An incompatible change is major: the title needs ! after the type or scope.
+# - Only compatible changes are minor: the title needs one of the minor-types input's types, or !.
+# - No change asks for nothing: any title passes, since a change of behaviour, such as a new
+#   command-line flag, is a feature that no API shows.
+# Every other type declares a patch, as does a title that isn't a Conventional Commits title.
+#
+# It runs no code from the repository and checks nothing out. It reads the title through the API,
+# never from the event, so a re-run after a title edit sees the new title. It hands its verdict on
+# as the artifact the verdict input names, title-level.<language>.<working directory> by
+# convention: {required, declared, minor-types}, with required and declared one of patch, minor and
+# major. _title-level.yml reads it to fix the title, and re-runs this job, by its name, API Level,
+# which it and _metadata-rerun.yml look for; it must not change without them.
+#
+# The calling job must grant what the level job declares, or the call fails before anything runs:
+#   contents: read       # the egress firewall reads .github/egress-firewall.yaml
+#   pull-requests: read  # read the pull request's title
+on:
+  workflow_call:
+    inputs:
+      levels:
+        description: The pattern of the artifacts that hold the API levels, e.g. api-level.go.root.*.
+        type: string
+        required: true
+      verdict:
+        description: The name of the artifact the verdict is handed on as.
+        type: string
+        required: true
+      minor-types:
+        description: >-
+          The Conventional Commits types that declare a minor change, separated by spaces or commas.
+        type: string
+        required: false
+        default: feat refactor
+      subject:
+        description: What the API is, for the messages, e.g. Go API.
+        type: string
+        required: false
+        default: API
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  level:
+    name: API Level
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    concurrency:
+      group: api-level-${{ github.ref }}-${{ inputs.verdict }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      pull-requests: read # Read the pull request's title
+    env:
+      LEVELS: ${{ inputs.levels }}
+    steps:
+      - name: Download API Levels
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: ${{ inputs.levels }}
+          path: ${{ runner.temp }}/api-levels
+      # The title is read through the API: a re-run after a title edit keeps the event of the first
+      # attempt, whose title is the old one. Nothing from the repository runs here: the level files
+      # are the caller's api job's, and only their fixed words are accepted.
+      - name: Check Title Level
+        id: check
+        uses: actions/github-script@v9.0.0
+        env:
+          MINOR_TYPES: ${{ inputs.minor-types }}
+          SUBJECT: ${{ inputs.subject }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const ranks = { patch: 0, minor: 1, major: 2 };
+            const requires = { none: 'patch', compatible: 'minor', incompatible: 'major' };
+
+            const minorTypes = process.env.MINOR_TYPES.split(/[\s,]+/).filter(Boolean);
+            if (!minorTypes.every((t) => /^[a-z]+$/.test(t))) {
+              core.setFailed('The minor-types input must hold Conventional Commits types of lowercase letters.');
+              return;
+            }
+
+            // A pattern that matches one artifact extracts it into dir itself; several, each into
+            // a directory of its own.
+            const dir = path.join(process.env.RUNNER_TEMP, 'api-levels');
+            const files = !fs.existsSync(dir) ? [] : [
+              path.join(dir, 'level'),
+              ...fs.readdirSync(dir, { withFileTypes: true })
+                .filter((d) => d.isDirectory()).map((d) => path.join(dir, d.name, 'level')),
+            ].filter((f) => fs.existsSync(f));
+            if (files.length === 0) {
+              core.setFailed(Number(process.env.GITHUB_RUN_ATTEMPT) > 1
+                ? `The API levels of this run's first attempt (${process.env.LEVELS}) are gone, as artifacts expire. Push a commit to compare the API again.`
+                : `The api job handed on no API level matching ${process.env.LEVELS}.`);
+              return;
+            }
+            let required = 'patch';
+            for (const file of files) {
+              const level = requires[fs.readFileSync(file, 'utf8').trim()];
+              if (!level) {
+                core.setFailed(`${file} holds no API level.`);
+                return;
+              }
+              if (ranks[level] > ranks[required]) required = level;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner, repo, pull_number: context.payload.pull_request.number,
+            });
+            const match = /^([a-z]+)(\([^)]+\))?(!)?: \S/.exec(pr.title);
+            const type = match?.[1] ?? '';
+            const declared = !match ? 'patch' : match[3] ? 'major' : minorTypes.includes(type) ? 'minor' : 'patch';
+
+            // The verdict _title-level.yml reads to fix the title.
+            const verdict = path.join(process.env.RUNNER_TEMP, 'title-level');
+            fs.mkdirSync(verdict, { recursive: true });
+            fs.writeFileSync(path.join(verdict, 'verdict.json'),
+              JSON.stringify({ required, declared, 'minor-types': minorTypes }));
+            await core.summary
+              .addHeading('Title Level', 3)
+              .addTable([
+                [{ data: 'Required by the API', header: true }, { data: 'Declared by the title', header: true }],
+                [required, declared],
+              ])
+              .write();
+
+            if (ranks[declared] >= ranks[required]) return;
+            const shown = type || 'not a Conventional Commits title';
+            const subject = process.env.SUBJECT;
+            const message = (required === 'major'
+              ? `This pull request changes the exported ${subject} incompatibly, a major change, but its title (${shown}) declares a ${declared} change. Add ! after the type or scope, or keep the API compatible.`
+              : `This pull request adds to the exported ${subject}, a minor change, but its title (${shown}) declares a patch. Use one of the types ${minorTypes.join(', ')}, or ! for a major change.`)
+              + ' See the job summary of the API jobs for the changes. Where the repository has the PR Metadata workflow, the title is fixed and this job re-run; otherwise, re-run it after editing the title.';
+            core.setOutput('message', message);
+      - name: Upload Verdict
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ inputs.verdict }}
+          path: ${{ runner.temp }}/title-level/verdict.json
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+      - name: Report Title Level
+        if: steps.check.outputs.message != ''
+        env:
+          MESSAGE: ${{ steps.check.outputs.message }}
+        run: |
+          echo "::error::$MESSAGE"
+          exit 1

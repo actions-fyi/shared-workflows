@@ -33,6 +33,11 @@ consumers:
       - pull-request
       - title
     reads: []
+  - from: .github/workflows/_title-level.yml
+    job: labels
+    passes:
+      - pull-request
+    reads: []
   - from: .github/workflows/pr-metadata.yml
     job: labels
     passes: []

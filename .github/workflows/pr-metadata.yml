@@ -9,9 +9,19 @@ name: PR Metadata
 # the title changed; see _metadata-rerun.yml. The labels job makes the type labels follow the
 # edited title; see _title-labels.yml. Each job runs only on its own workflows' runs, and the rerun
 # and labels jobs get no secrets.
+#
+# The Go and TypeScript checks, Test Go and Test TypeScript, of the org ruleset and of this
+# repository's own callers, fail when a title declares a lower level than the pull request's change
+# to the exported API has. The level job raises such a title; see _title-level.yml.
+#
+# A workflow_run trigger can't filter by conclusion, so every completed run of a listed workflow
+# starts this listener. Each job decides in its own if whether it acts on that run, so a reusable
+# workflow is only expanded for a run it acts on, and any other run shows one skipped job per job
+# here. Only workflows with names of their own are listed: the Go template, whose copies run on
+# pushes and are named Test, as are other checks, doesn't start it.
 on:
   workflow_run:
-    workflows: ["Lint Metadata", "Relay Title Edit"]
+    workflows: ["Lint Metadata", "Relay Title Edit", "Test Go", "Test TypeScript"]
     types: [completed]
 
 permissions: {}
@@ -65,3 +75,29 @@ jobs:
       issues: write # Read the repository's labels; add and remove labels
       pull-requests: write # Read the pull request; label it
     uses: $/.github/workflows/_title-labels.yml
+
+  level:
+    name: Title Level
+    # Not in a fork: Claude and Prompt Guard need the org's secrets, which a fork doesn't get. Only
+    # a pull request's failed first run: a re-run follows a title fix, and a passed run needs none.
+    if: >-
+      github.repository_owner == 'actions-fyi'
+      && (github.event.workflow_run.name == 'Test Go'
+        || github.event.workflow_run.name == 'Test TypeScript')
+      && github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.run_attempt == 1
+    cache-mode: none
+    # The union of what the jobs of _title-level.yml declare; a called job can't get more.
+    permissions:
+      actions: write # Read the run's verdicts; re-run the API Level jobs
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      id-token: write # Log in to OpenBao for Prompt Guard
+      issues: write # Escalate a flag; add and remove labels
+      pull-requests: write # Read the pull request; apply the title; label it
+    uses: $/.github/workflows/_title-level.yml
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      PROMPT_GUARD_CLIENT_ID: ${{ secrets.PROMPT_GUARD_CLIENT_ID }}
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}

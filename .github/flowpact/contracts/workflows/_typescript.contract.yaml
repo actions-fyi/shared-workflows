@@ -19,6 +19,11 @@ interface:
       required: false
       default: typescript
       description: 'The language the coverage is reported under: typescript or javascript.'
+    minor-types:
+      type: string
+      required: false
+      default: feat refactor
+      description: The Conventional Commits types that declare a minor change, separated by spaces or commas. ! after the type or scope declares a major change, and every other type a patch.
     scripts:
       type: string
       required: false
@@ -30,6 +35,17 @@ interface:
       default: .
       description: The directory of the package to check, relative to the repository's root. It must hold package.json and the lockfile.
   outputs: {}
+calls:
+  - job: api-level
+    uses: .github/workflows/_api-level.yml
+    with:
+      levels: api-level.typescript.${{ needs.project.outputs.slug }}.*
+      minor-types: ${{ inputs.minor-types }}
+      subject: TypeScript API
+      verdict: title-level.typescript.${{ needs.project.outputs.slug }}
+    needs:
+      - api
+      - project
 consumers:
   - from: .github/workflows/typescript.yml
     job: fixture
