@@ -2,8 +2,7 @@ name: PR Metadata
 # Lint Metadata is the org ruleset workflow that checks the title. Its runs on pull requests start
 # this listener, which runs with the secrets and a write token, for fork pull requests too. A
 # workflow_run trigger matches workflows by name, not by file, so that workflow keeps a full name
-# of its own instead of the bare Lint. "Check Metadata" is its old name, which branches cut before
-# the rename still run under; remove it once those are gone.
+# of its own instead of the bare Lint.
 #
 # A title edit starts no run of Lint Metadata, so the same listener also follows Relay Title Edit,
 # title-edit.yml, which runs on edited pull requests, where the rerun job re-runs Lint Metadata when
@@ -22,7 +21,7 @@ name: PR Metadata
 # pushes and are named Test, as are other checks, doesn't start it.
 on:
   workflow_run:
-    workflows: ["Lint Metadata", "Check Metadata", "Relay Title Edit", "Test Go", "Test TypeScript"]
+    workflows: ["Lint Metadata", "Relay Title Edit", "Test Go", "Test TypeScript"]
     types: [completed]
 
 permissions: {}
@@ -33,8 +32,7 @@ jobs:
     # Not in a fork: Claude and Prompt Guard need the org's secrets, which a fork doesn't get.
     if: >-
       github.repository_owner == 'actions-fyi'
-      && (github.event.workflow_run.name == 'Lint Metadata'
-        || github.event.workflow_run.name == 'Check Metadata')
+      && github.event.workflow_run.name == 'Lint Metadata'
     cache-mode: none
     permissions:
       actions: write # Re-run the failed Lint Metadata jobs
