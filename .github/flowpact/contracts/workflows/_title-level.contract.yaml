@@ -36,6 +36,13 @@ calls:
     needs:
       - collect
       - resolve
+  - job: labels
+    uses: .github/workflows/_title-labels.yml
+    with:
+      pull-request: ${{ needs.resolve.outputs.number }}
+    needs:
+      - apply
+      - resolve
 consumers:
   - from: .github/workflows/pr-metadata.yml
     job: level
