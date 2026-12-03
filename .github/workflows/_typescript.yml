@@ -330,7 +330,7 @@ jobs:
       # stays off, so the cache input alone decides: it would fail a package whose packageManager
       # names npm but that has no lockfile. pnpm's store is cached by pnpm/action-setup.
       - name: Set Up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ needs.project.outputs.node-version }}
           node-version-file: ${{ needs.project.outputs.node-version-file }}
@@ -536,7 +536,7 @@ jobs:
           persist-credentials: false
       # semver-checks' own Node.js, not the package's: it only parses the package.
       - name: Set Up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: lts/*
           package-manager-cache: false

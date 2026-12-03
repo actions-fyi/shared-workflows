@@ -64,7 +64,7 @@ permissions: {}
 env:
   # The Task of a repository without a tool directive for it; the same as in _go.yml.
   # renovate: datasource=go depName=github.com/go-task/task/v3
-  TASK_VERSION: v3.54.0
+  TASK_VERSION: v3.55.0
   # The same as in _go.yml, so the fix matches what its lint job enforces.
   # renovate: datasource=go depName=github.com/golangci/golangci-lint/v2
   GOLANGCI_LINT_VERSION: v2.15.0
