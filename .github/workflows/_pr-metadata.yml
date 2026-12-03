@@ -15,15 +15,19 @@ name: PR Metadata
 #   pull request's Lint Metadata runs, so that check sees the new title;
 # - writes its description, if it is empty. Later pushes rewrite it, until someone edits it; from
 #   then on it is theirs;
-# - reviews the level a valid title declares, once: on the pull request's first run, the first run
-#   of Lint Metadata for its head branch; later pushes don't review it again. ! declares major, a
-#   type of MINOR_TYPES minor, and every other type a patch. The checks of _go.yml,
-#   _typescript.yml and flowpact only see what an API or an interface shows; a change of
-#   behaviour, or a break that keeps the signatures, needs a reader. Haiku answers a level, the type that describes the change, and how
-#   sure it is, in fixed words only. When it is sure and the title declares less, the title is
-#   raised: ! is added for a major change, and Haiku's type, feat or refactor, put in for a minor
-#   one. When it is sure and the title declares more, a comment suggests the lower level and the
-#   title stays: an extra release is cheap, and the author may know better.
+# - reviews the level a valid title declares, once per pull request: on its first run, the first
+#   run of Lint Metadata for its head since the pull request was created; later pushes don't
+#   review it again. ! declares major, a type of MINOR_TYPES minor, and every other type a patch.
+#   The checks of _go.yml, _typescript.yml and flowpact only see what an API or an interface
+#   shows; a change of behaviour, or a break that keeps the signatures, needs a reader. Haiku
+#   answers a level, the type that describes the change, and how sure it is, in fixed words only.
+#   When it is sure and the title declares less, the title is raised: ! is added for a major
+#   change, and Haiku's type, feat or refactor, put in for a minor one. When it is sure and the
+#   title declares more, a comment suggests the lower level and the title stays: an extra release
+#   is cheap, and the author may know better. A first run whose title is invalid has the rewrite
+#   job choose the type and ! from the diff instead, and one whose texts the guard doesn't judge
+#   clean runs no Claude job at all, so neither is reviewed later; the API and flowpact checks
+#   still hold every title to the level they can prove.
 # Then _title-labels.yml applies the suggested labels together with the type labels the final title
 # implies, such as feature for feat and breaking for !, which win over Haiku's, and removes the
 # type labels it doesn't imply. Title edits by hand reach it through the listener's run of Relay
@@ -189,10 +193,14 @@ jobs:
 
             // The pull request's first run: no earlier run of this workflow for its head. Later
             // pushes don't review the level again.
+            // Only runs since the pull request was created: a branch name an earlier pull request
+            // used doesn't count.
+            const created = new Date(pr.created_at).getTime();
             const earlier = (await github.paginate(github.rest.actions.listWorkflowRuns, {
               owner, repo, workflow_id: run.workflow_id, event: 'pull_request',
-              branch: run.head_branch, per_page: 100,
+              branch: run.head_branch, created: `>=${pr.created_at}`, per_page: 100,
             })).filter((r) => r.id < run.id
+              && new Date(r.created_at).getTime() >= created
               && r.head_repository?.full_name === run.head_repository?.full_name);
             core.setOutput('first-run', String(earlier.length === 0));
 
@@ -361,10 +369,10 @@ jobs:
             END
 
   # Runs no agent. Takes Claude's output as its input: Haiku's labels, when the classify job ran,
-  # and Claude's title, when the apply-title or apply-level job applied one. It applies the labels together with the
-  # type labels the title implies, which win over them; see _title-labels.yml. Without a title of
-  # Claude's, it reads the title through the API. It runs on every first run of Lint Metadata, so
-  # the labels also follow a title changed by a push's own run.
+  # and Claude's title, when the apply-title or apply-level job applied one. It applies the labels
+  # together with the type labels the title implies, which win over them; see _title-labels.yml.
+  # Without a title of Claude's, it reads the title through the API. It runs on the first attempt
+  # of every Lint Metadata run, so the labels also follow a title changed by a push's own run.
   labels:
     name: Labels
     needs: [resolve, classify, rewrite, apply-title, apply-level]
