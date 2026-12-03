@@ -112,10 +112,14 @@ jobs:
             const { owner, repo } = context.repo;
             const ranks = { patch: 0, minor: 1, major: 2 };
 
+            // A pattern that matches one artifact extracts it into dir itself; several, each into
+            // a directory of its own.
             const dir = path.join(process.env.RUNNER_TEMP, 'verdicts');
-            const files = fs.existsSync(dir)
-              ? fs.readdirSync(dir).map((d) => path.join(dir, d, 'verdict.json')).filter((f) => fs.existsSync(f))
-              : [];
+            const files = !fs.existsSync(dir) ? [] : [
+              path.join(dir, 'verdict.json'),
+              ...fs.readdirSync(dir, { withFileTypes: true })
+                .filter((d) => d.isDirectory()).map((d) => path.join(dir, d.name, 'verdict.json')),
+            ].filter((f) => fs.existsSync(f));
             if (files.length === 0) {
               core.notice('The run handed on no title level verdict, so nothing is done.');
               return;
@@ -128,7 +132,7 @@ jobs:
               const types = verdict['minor-types'];
               if (!(verdict.required in ranks) || !Array.isArray(types)
                   || !types.every((t) => typeof t === 'string' && /^[a-z]+$/.test(t))) {
-                core.setFailed(`${path.basename(path.dirname(file))} isn't a title level verdict.`);
+                core.setFailed(`${path.relative(dir, file)} isn't a title level verdict.`);
                 return;
               }
               if (ranks[verdict.required] > ranks[required]) required = verdict.required;
@@ -221,9 +225,11 @@ jobs:
           else
             echo "(The diff is too large to fetch; use files.txt.)" > "$dir/pr.diff"
           fi
-          # The API changes the check found, as code identifiers; like the diff, not screened.
+          # The API changes the check found, as code identifiers; like the diff, not screened. A
+          # pattern that matches one artifact extracts it into the path itself; several, each into a
+          # directory of its own.
           shopt -s nullglob
-          for report in "$RUNNER_TEMP"/api-levels/*/report.md; do
+          for report in "$RUNNER_TEMP"/api-levels/report.md "$RUNNER_TEMP"/api-levels/*/report.md; do
             cat -- "$report"
           done > "$dir/api.md"
       - name: Upload Pull Request

@@ -97,10 +97,14 @@ jobs:
               return;
             }
 
+            // A pattern that matches one artifact extracts it into dir itself; several, each into
+            // a directory of its own.
             const dir = path.join(process.env.RUNNER_TEMP, 'api-levels');
-            const files = fs.existsSync(dir)
-              ? fs.readdirSync(dir).map((d) => path.join(dir, d, 'level')).filter((f) => fs.existsSync(f))
-              : [];
+            const files = !fs.existsSync(dir) ? [] : [
+              path.join(dir, 'level'),
+              ...fs.readdirSync(dir, { withFileTypes: true })
+                .filter((d) => d.isDirectory()).map((d) => path.join(dir, d.name, 'level')),
+            ].filter((f) => fs.existsSync(f));
             if (files.length === 0) {
               core.setFailed(Number(process.env.GITHUB_RUN_ATTEMPT) > 1
                 ? `The API levels of this run's first attempt (${process.env.LEVELS}) are gone, as artifacts expire. Push a commit to compare the API again.`
