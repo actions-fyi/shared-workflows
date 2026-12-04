@@ -80,7 +80,7 @@ jobs:
     name: Languages
     # Not in a private or internal repository; see the top.
     if: ${{ !github.event.repository.private }}
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     permissions:
       contents: read # Read the repository's languages
     outputs:

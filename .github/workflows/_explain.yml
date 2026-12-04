@@ -77,7 +77,7 @@ jobs:
           && github.event.workflow_run.head_branch == github.event.repository.default_branch
         )
       )
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     permissions:
       actions: read # Read the run's jobs
       pull-requests: read # Find the pull request
@@ -141,7 +141,7 @@ jobs:
     name: Fetch Failed Logs
     needs: resolve
     if: needs.resolve.outputs.mode == 'report'
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     concurrency:
       group: explain-actions-lock-${{ needs.resolve.outputs.key }}
       cancel-in-progress: true
@@ -321,7 +321,7 @@ jobs:
     name: Report Failure
     needs: [resolve, fetch, explain, screen]
     if: always() && !cancelled() && needs.resolve.outputs.mode == 'report'
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     # One group for every job that opens, comments on or closes an issue or a pull request, in any
     # workflow, resolve-report included: two quick runs never both create a comment or an issue.
     # queue: max lets the others wait their turn instead of replacing each other.
@@ -404,7 +404,7 @@ jobs:
     name: Resolve Report
     needs: resolve
     if: needs.resolve.outputs.mode == 'resolve'
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     concurrency:
       group: issues-and-pull-requests
       queue: max

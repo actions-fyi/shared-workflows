@@ -55,7 +55,7 @@ jobs:
     if: >-
       github.event.workflow_run.event == 'pull_request'
       && github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     timeout-minutes: 5
     # Edits in quick succession re-run the check once, for the last of them.
     concurrency:

@@ -110,7 +110,7 @@ jobs:
   resolve:
     name: Find Pull Request
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.run_attempt == 1
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     permissions:
       pull-requests: read # Find the pull request and read its metadata
       actions: read # Find the pull request's earlier runs, for its first run
@@ -214,7 +214,7 @@ jobs:
       || needs.resolve.outputs.title-valid == 'false'
       || needs.resolve.outputs.write-description == 'true'
       || (needs.resolve.outputs.first-run == 'true' && needs.resolve.outputs.title-valid == 'true')
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     permissions:
       pull-requests: read # Read the title, body, commits and diff
     env:
@@ -506,7 +506,7 @@ jobs:
     name: Apply PR Title
     needs: [resolve, rewrite, screen-title]
     if: needs.rewrite.outputs.title != ''
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     continue-on-error: true
     concurrency:
       group: pr-metadata-title-${{ needs.resolve.outputs.number }}
@@ -533,7 +533,7 @@ jobs:
     name: Re-run Lint Metadata
     needs: [resolve, apply-title]
     if: needs.apply-title.outputs.applied == 'true'
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     permissions:
       actions: write # Re-run the failed jobs of the Lint Metadata runs
     steps:
@@ -675,7 +675,7 @@ jobs:
     name: Apply Title Level
     needs: [resolve, review-level]
     if: needs.review-level.outputs.review != ''
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     timeout-minutes: 5
     # Advisory, like the review.
     continue-on-error: true
@@ -901,7 +901,7 @@ jobs:
     name: Post PR Description
     needs: [resolve, description, screen-description]
     if: needs.description.outputs.description != ''
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     continue-on-error: true
     concurrency:
       group: pr-metadata-description-${{ needs.resolve.outputs.number }}
