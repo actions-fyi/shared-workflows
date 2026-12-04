@@ -77,6 +77,33 @@ remotes:
         id-token: write
         pull-requests: write
         issues: write
+  actions/attest@v4.1.0:
+    sha: 59d89421af93a897026c735860bf21b6eb4f7b26
+    kind: action
+    using: node24
+    inputs:
+      subject-path: {}
+      subject-digest: {}
+      subject-name: {}
+      subject-checksums: {}
+      subject-version: {}
+      sbom-path: {}
+      predicate-type: {}
+      predicate: {}
+      predicate-path: {}
+      push-to-registry:
+        default: false
+      create-storage-record:
+        default: true
+      show-summary:
+        default: true
+      github-token:
+        default: ${{ github.token }}
+    outputs:
+      - bundle-path
+      - attestation-id
+      - attestation-url
+      - storage-record-ids
   actions/cache/restore@v6.1.0:
     sha: 55cc8345863c7cc4c66a329aec7e433d2d1c52a9
     kind: action
