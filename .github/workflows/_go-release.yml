@@ -380,7 +380,8 @@ jobs:
           done
           touch -h -d "@$SOURCE_DATE_EPOCH" "$stage"/*
           if [[ "$ARCHIVE" == *.zip ]]; then
-            (cd "$stage" && TZ=UTC zip -q -X -D "$OUTPUT/$ARCHIVE" $(ls -A | LC_ALL=C sort))
+            (cd "$stage" && find . -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort \
+              | TZ=UTC zip -q -X -D "$OUTPUT/$ARCHIVE" -@)
           else
             tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
               --format=gnu -C "$stage" -cf - . | gzip -9 -n > "$OUTPUT/$ARCHIVE"

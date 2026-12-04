@@ -224,7 +224,15 @@ jobs:
           module="$(awk '$1 == "module" { gsub(/["`]/, "", $2); print $2; exit }' <<< "$gomod")"
           [[ "$module" =~ ^[A-Za-z0-9.~_/-]+$ ]] || fail "The root go.mod declares no valid module path."
           # The proxy's case encoding: each upper case letter becomes ! and the letter in lower case.
-          escaped="$(sed 's/[A-Z]/!\L&/g' <<< "$module")"
+          escaped=""
+          for ((i = 0; i < ${#module}; i++)); do
+            char="${module:i:1}"
+            if [[ "$char" == [A-Z] ]]; then
+              escaped+="!${char,}"
+            else
+              escaped+="$char"
+            fi
+          done
           url="https://proxy.golang.org/$escaped/@v/$TAG.info"
           info="$(curl -fsS --retry 5 --retry-all-errors --retry-delay 15 "$url")" \
             || fail "proxy.golang.org didn't serve $module@$TAG."
