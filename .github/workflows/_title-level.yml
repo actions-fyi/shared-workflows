@@ -77,10 +77,9 @@ jobs:
       github.event.workflow_run.event == 'pull_request'
       && github.event.workflow_run.conclusion == 'failure'
       && github.event.workflow_run.run_attempt == 1
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     timeout-minutes: 5
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       actions: read # Download the verdicts of the triggering run
       pull-requests: read # Find the pull request and read its title
     outputs:
@@ -189,10 +188,9 @@ jobs:
     name: Collect Pull Request
     needs: resolve
     if: needs.resolve.outputs.mode == 'type'
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     timeout-minutes: 5
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       actions: read # Download the API changes of the triggering run
       pull-requests: read # Read the title, body, commits and diff
     env:
@@ -367,13 +365,12 @@ jobs:
     if: >-
       ${{ !cancelled() && (needs.resolve.outputs.mode == 'bang'
       || (needs.resolve.outputs.mode == 'type' && needs.pick.outputs.type != '')) }}
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     timeout-minutes: 5
     # Shared with _pr-metadata.yml's title fix, so the two never write at once.
     concurrency:
       group: pr-metadata-title-${{ needs.resolve.outputs.number }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: write # Rewrite the title
     steps:
       - name: Apply Title
@@ -426,10 +423,9 @@ jobs:
     needs: [resolve, apply]
     if: >-
       ${{ !cancelled() && (needs.resolve.outputs.mode == 'rerun' || needs.apply.result == 'success') }}
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     timeout-minutes: 5
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       actions: write # Re-run the API Level jobs
     steps:
       - name: Re-run API Level
@@ -472,7 +468,6 @@ jobs:
     needs: [resolve, apply]
     if: ${{ !cancelled() && needs.apply.result == 'success' }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: write # Read the repository's labels; add and remove labels
       pull-requests: write # Read the pull request; label it
     uses: $/.github/workflows/_title-labels.yml

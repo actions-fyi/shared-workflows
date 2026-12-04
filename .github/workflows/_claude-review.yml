@@ -69,9 +69,8 @@ jobs:
       && github.event.pull_request.user.type != 'Bot'
       && !startsWith(github.head_ref, 'renovate/')
       && !startsWith(github.head_ref, 'dependabot/')
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: read # Read the pull request's comments
       pull-requests: read # Read the pull request, its commits, reviews and review comments
     steps:
@@ -135,9 +134,8 @@ jobs:
     name: Guard Verdict
     needs: guard
     if: ${{ !cancelled() && needs.guard.result != 'skipped' }}
-    runs-on: ubuntu-24.04-firewall
-    permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
+    permissions: {}
     steps:
       - name: Check Verdict
         env:
@@ -452,13 +450,12 @@ jobs:
     name: Post Review
     needs: [claude, screen]
     if: needs.claude.outputs.review != ''
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     continue-on-error: true
     concurrency:
       group: claude-review-${{ github.ref }}
       cancel-in-progress: true
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: write # Post the review
     steps:
       # One review on the commit Claude reviewed. A comment can only sit on a line the diff adds or

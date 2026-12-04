@@ -58,7 +58,6 @@ jobs:
     # What the rerun job of _metadata-rerun.yml declares; a called job can't get more.
     permissions:
       actions: write # Read the relay run's jobs; re-run the Lint Metadata runs
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
     uses: $/.github/workflows/_metadata-rerun.yml
 
   labels:
@@ -71,7 +70,6 @@ jobs:
     cache-mode: none
     # What the labels job of _title-labels.yml declares; a called job can't get more.
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: write # Read the repository's labels; add and remove labels
       pull-requests: write # Read the pull request; label it
     uses: $/.github/workflows/_title-labels.yml

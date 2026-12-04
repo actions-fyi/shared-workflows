@@ -27,7 +27,7 @@ permissions: {}
 jobs:
   changes:
     name: Changed Workflows
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     permissions:
       contents: read # Compare the changes against the base
     outputs:

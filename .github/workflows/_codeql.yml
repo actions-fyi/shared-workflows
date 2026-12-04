@@ -80,7 +80,7 @@ jobs:
     name: Languages
     # Not in a private or internal repository; see the top.
     if: ${{ !github.event.repository.private }}
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     permissions:
       contents: read # Read the repository's languages
     outputs:
@@ -205,13 +205,19 @@ jobs:
   # Posts CodeQL Results, the check to require; see the top. It runs even when a job before it
   # failed or was cancelled, so the check fails rather than never arriving. Only pull requests and
   # merge groups have required checks, so pushes and scheduled runs post none.
+  #
+  # Posting runs octo-sts/action, which holds the job's OIDC token, so pull requests and merge
+  # groups run on the firewall runner. Pushes and scheduled runs only check the results with bash,
+  # so they don't take a firewall runner; see .github/egress-firewall.yaml.
   results:
     name: Results
     needs: [languages, analyze, upload]
     if: ${{ always() }}
-    runs-on: ubuntu-24.04-firewall
+    runs-on: >-
+      ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+      && 'ubuntu-24.04-firewall' || 'ubuntu-24.04' }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      contents: read # On the firewall runner, the firewall reads .github/egress-firewall.yaml
       id-token: write # Exchange the job's OIDC token with Octo STS
     env:
       POST: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}

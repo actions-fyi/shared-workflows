@@ -417,12 +417,11 @@ jobs:
     name: Apply Labels and Type
     needs: classify
     if: needs.classify.outputs.result != ''
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     timeout-minutes: 5
     concurrency:
       group: auto-label-apply-${{ github.event.issue.number }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: write # Label the issue and set its type
     steps:
       - name: Apply Labels and Type

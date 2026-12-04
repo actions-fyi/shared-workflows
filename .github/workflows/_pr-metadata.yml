@@ -110,9 +110,8 @@ jobs:
   resolve:
     name: Find Pull Request
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.run_attempt == 1
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: read # Find the pull request and read its metadata
       actions: read # Find the pull request's earlier runs, for its first run
     outputs:
@@ -215,9 +214,8 @@ jobs:
       || needs.resolve.outputs.title-valid == 'false'
       || needs.resolve.outputs.write-description == 'true'
       || (needs.resolve.outputs.first-run == 'true' && needs.resolve.outputs.title-valid == 'true')
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: read # Read the title, body, commits and diff
     env:
       GH_TOKEN: ${{ github.token }}
@@ -381,7 +379,6 @@ jobs:
     needs: [resolve, classify, rewrite, apply-title, apply-level]
     if: ${{ !cancelled() && needs.resolve.outputs.number != '' }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: write # Read the repository's labels; add and remove labels
       pull-requests: write # Read the pull request; label it
     uses: $/.github/workflows/_title-labels.yml
@@ -509,12 +506,11 @@ jobs:
     name: Apply PR Title
     needs: [resolve, rewrite, screen-title]
     if: needs.rewrite.outputs.title != ''
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     continue-on-error: true
     concurrency:
       group: pr-metadata-title-${{ needs.resolve.outputs.number }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: write # Rewrite the title
     outputs:
       applied: ${{ steps.apply.outputs.applied }}
@@ -537,9 +533,8 @@ jobs:
     name: Re-run Lint Metadata
     needs: [resolve, apply-title]
     if: needs.apply-title.outputs.applied == 'true'
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       actions: write # Re-run the failed jobs of the Lint Metadata runs
     steps:
       - name: Re-run Lint Metadata
@@ -680,7 +675,7 @@ jobs:
     name: Apply Title Level
     needs: [resolve, review-level]
     if: needs.review-level.outputs.review != ''
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     timeout-minutes: 5
     # Advisory, like the review.
     continue-on-error: true
@@ -688,7 +683,6 @@ jobs:
     concurrency:
       group: pr-metadata-title-${{ needs.resolve.outputs.number }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: write # Write, update or delete the suggestion comment
       pull-requests: write # Raise the title
     steps:
@@ -907,13 +901,12 @@ jobs:
     name: Post PR Description
     needs: [resolve, description, screen-description]
     if: needs.description.outputs.description != ''
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     continue-on-error: true
     concurrency:
       group: pr-metadata-description-${{ needs.resolve.outputs.number }}
       cancel-in-progress: true
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: write # Write the description
     steps:
       - name: Post Description

@@ -40,7 +40,6 @@ name: Title Labels
 # opened it, always come from the API: no caller has them.
 #
 # The calling job must grant what the labels job declares, or the call fails before anything runs:
-#   contents: read        # the egress firewall reads .github/egress-firewall.yaml
 #   issues: write         # read the repository's labels; add and remove labels
 #   pull-requests: write  # read the pull request; label it
 on:
@@ -88,13 +87,12 @@ env:
 jobs:
   labels:
     name: Sync Labels
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
     timeout-minutes: 5
     # One at a time per pull request, from either caller; each reads the latest title.
     concurrency:
       group: title-labels-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: write # Read the repository's labels; add and remove labels
       pull-requests: write # Read the pull request; label it
     steps:
