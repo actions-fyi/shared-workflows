@@ -1,0 +1,562 @@
+name: Release
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and drafts the release of a Go repository: the caller is the
+# org's workflow template go-release.yml, which runs it on the push of a v* tag. It runs as part of
+# the caller's run, in the released repository's context: the caller's event, token and secrets.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# It ends with a complete draft and publishes nothing. The release manager pushes the tag, may
+# write the notes before or after, reviews the draft, and publishes it in GitHub's UI; publishing
+# starts _distribute.yml, which moves the mutable channels: image tags and the Go module proxy.
+# No workflow ever publishes a release, and once published, a release and its assets are immutable.
+#
+# The jobs:
+# - Tag checks the tag, reads the repository's custom properties, finds the commands to build, and
+#   finds or creates the draft (the draft action of this repository):
+#   - The tag is vMAJOR.MINOR.PATCH, optionally with a -prerelease suffix, which makes the release
+#     a prerelease. Build metadata (+...) isn't allowed: the go command ignores it.
+#   - The tagged commit is reachable from the default branch, so a tag on a branch nobody reviewed
+#     releases nothing.
+#   - Only the root module is released, so the root must hold a go.mod. A module in a
+#     subdirectory is tagged dir/vX.Y.Z, which the caller's v* filter never matches.
+#   - From v2 on, the module path must end in /vN of the tag's major version, and before v2 it must
+#     not end in a major version suffix, as the go command requires.
+# - Binaries, one job per command and platform: builds the command, packs it into an archive
+#   (zip on Windows, tar.gz elsewhere) with the repository's LICENSE and README files, writes a
+#   CycloneDX SBOM of the binary, and attaches the archive with the attach action, which attests its
+#   provenance and the SBOM. A library module has no command, so it gets no such job.
+# - Image, when the custom property go-release-image is true: builds the image-package input with
+#   ko for the linux platforms, pushes it by digest only, without a tag, attests it in the
+#   registry, and attaches a text file with the image's reference and digest, which
+#   _distribute.yml tags once the release is published. Nothing can pull the image by a version
+#   before then.
+# - Finish merges the notes of other drafts of the tag into the run's draft, and deletes them.
+#
+# What a job builds, it also attests and uploads: no release asset is handed between jobs as a
+# workflow artifact, so every attestation names the job that built its subject. A re-run of a
+# failed job builds again and replaces the assets its first attempt uploaded.
+#
+# Builds are reproducible from the tag: -trimpath, CGO_ENABLED=0, and SOURCE_DATE_EPOCH from the
+# commit's time, which also dates the archives' entries. -ldflags stamp main.version with the tag
+# and main.commit with the commit, where the command declares those variables; the linker ignores
+# them where it doesn't. Go comes from setup-go, in the version of the root go.mod: its toolchain
+# directive, else its go directive. Nothing is cached: a cache another ref saved must not reach a
+# release.
+#
+# Configuration, so the org's template stays the same file in every repository:
+# - Custom properties, typed, which only org owners set, read from the event's repository object
+#   (GitHub documents custom_properties there for push and release events). So a re-run sees the
+#   properties as they were at the tag push; to release with others, push a new tag.
+#   - go-release-platforms, a multi select of GOOS/GOARCH pairs such as linux/amd64: the binaries'
+#     platforms, and, of those, the linux ones are the image's. Without any, no binaries are built,
+#     and the image is built for linux/amd64 and linux/arm64.
+#   - go-release-image, true or false: whether to build the image.
+# - Repository variables, for free-form values, which the template passes in:
+#   - GO_RELEASE_COMMANDS, the commands input: the packages to ship as binaries, as directories of
+#     the root module such as ./cmd/app, separated by spaces. Without it, every package main of
+#     the root module outside internal directories, which the go command skips testdata, vendor, _
+#     and . directories and nested modules of by itself.
+#   - GO_RELEASE_IMAGE, the image-package input: the package the image is built from. Without it,
+#     the root package.
+#
+# Names:
+# - A binary is named after its package, as go build names it: the last element of the import
+#   path, or the one before a major version suffix. Its archive is
+#   <binary>_<version>_<goos>_<goarch>.tar.gz or .zip, where the version is the tag without its v.
+# - The image is ghcr.io/<owner>/<repository> for the root package, and
+#   ghcr.io/<owner>/<repository>/<binary> for another one, in lower case. ko puts the binary at
+#   /ko-app/<binary>, the image's entrypoint; ko reads the repository's .ko.yaml, such as its base
+#   image. OpenBao, which loads plugins from such images, takes the binary's path from the
+#   entrypoint, so binary_name needs no setting there.
+# - The image's reference is attached as <binary>_<version>_image.txt.
+#
+# Tokens:
+# - The draft is created and written with a token from Octo STS, identity go-release of the org's
+#   .github repository, never with GITHUB_TOKEN: a draft GITHUB_TOKEN created is reported not to
+#   start release: published workflows when a person publishes it. Its trust policy lets only this
+#   workflow, at a v* tag of this repository, run on a v* tag of the org's repositories, get a token
+#   that can write the repository's contents, releases included.
+# - GITHUB_TOKEN holds contents: read, and packages: write in the image job, which pushes the
+#   image to the GitHub Container Registry.
+# - The OIDC token signs the attestations with Sigstore, keyless, and exchanges for the Octo STS
+#   token.
+# The jobs run the repository's code at the tag, which only release managers can push: a tag
+# ruleset on v* must restrict who creates them, and forbid updating and deleting them.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   contents: read      # check the repository out, compare the tag with the default branch
+#   id-token: write     # exchange for the Octo STS token; sign the attestations
+#   attestations: write # store the attestations
+#   packages: write     # image: push the image
+on:
+  workflow_call:
+    inputs:
+      commands:
+        description: >-
+          The packages of the root module to ship as binaries, as directories such as ./cmd/app,
+          separated by spaces. Empty for every package main outside internal directories.
+        type: string
+        required: false
+        default: ''
+      image-package:
+        description: >-
+          The package of the root module the image is built from, as a directory such as
+          ./cmd/server, when the custom property go-release-image is true. Empty for the root
+          package.
+        type: string
+        required: false
+        default: ''
+
+permissions: {}
+
+env:
+  # Builds the image.
+  # renovate: datasource=go depName=github.com/google/ko
+  KO_VERSION: v0.19.1
+  # Pushes the image by digest, and logs in to the registry for ko's base image and the
+  # attestation.
+  # renovate: datasource=go depName=github.com/google/go-containerregistry
+  CRANE_VERSION: v0.22.1
+  # Writes each binary's SBOM.
+  # renovate: datasource=go depName=github.com/CycloneDX/cyclonedx-gomod
+  CYCLONEDX_GOMOD_VERSION: v1.12.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tag:
+    name: Tag
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
+    permissions:
+      contents: read # Check the repository out, and compare the tag with the default branch
+      id-token: write # Exchange for the Octo STS token that writes the draft
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      epoch: ${{ steps.tag.outputs.epoch }}
+      binaries: ${{ steps.commands.outputs.binaries }}
+      image: ${{ steps.properties.outputs.image }}
+      image-platforms: ${{ steps.properties.outputs.image-platforms }}
+      release-id: ${{ steps.draft.outputs.release-id }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [[ "$REF_TYPE" == tag ]] || fail "This workflow releases tags; it ran on a $REF_TYPE."
+          number='(0|[1-9][0-9]*)'
+          identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          [[ "$TAG" =~ ^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$ ]] \
+            || fail "The tag $TAG isn't vMAJOR.MINOR.PATCH with an optional -prerelease suffix."
+          major="${BASH_REMATCH[1]}"
+          prerelease=false
+          [[ "$TAG" == *-* ]] && prerelease=true
+
+          commit="$(git rev-parse 'HEAD^{commit}')"
+          status="$(gh api "repos/$REPOSITORY/compare/$DEFAULT_BRANCH...$commit" --jq .status)" \
+            || fail "Couldn't compare $TAG with the default branch $DEFAULT_BRANCH."
+          [[ "$status" == identical || "$status" == behind ]] \
+            || fail "$TAG points at $commit, which isn't on the default branch $DEFAULT_BRANCH."
+
+          [[ -f go.mod ]] || fail "The repository's root holds no go.mod; only the root module is released."
+          module="$(awk '$1 == "module" { gsub(/["`]/, "", $2); print $2; exit }' go.mod)"
+          [[ -n "$module" ]] || fail "The root go.mod declares no module path."
+          if [[ "$module" =~ [/.]v([0-9]+)$ ]]; then
+            suffix="${BASH_REMATCH[1]}"
+            (( major >= 2 && suffix == major )) \
+              || fail "The module path $module ends in v$suffix, which $TAG of major version $major doesn't match."
+          elif (( major >= 2 )); then
+            fail "$TAG is major version $major, so the module path $module must end in /v$major."
+          fi
+
+          {
+            echo "version=${TAG#v}"
+            echo "prerelease=$prerelease"
+            echo "epoch=$(git log -1 --format=%ct HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::Releasing $module $TAG from $commit$([[ "$prerelease" == true ]] && echo ', as a prerelease')."
+      # Values of the event, never run: the platforms are checked against a strict pattern.
+      - name: Read Properties
+        id: properties
+        env:
+          PROPERTIES: ${{ toJSON(github.event.repository.custom_properties) }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          platforms="$(jq -c '(.["go-release-platforms"] // [])
+            | if type == "array" then . elif type == "string" then [.] else [] end' <<< "$PROPERTIES")"
+          while IFS= read -r platform; do
+            [[ "$platform" =~ ^[a-z0-9]+/[a-z0-9]+$ ]] \
+              || fail "The custom property go-release-platforms holds $platform, which isn't a GOOS/GOARCH pair."
+          done < <(jq -r '.[]' <<< "$platforms")
+          image="$(jq -r '(.["go-release-image"] // false) | tostring' <<< "$PROPERTIES")"
+          [[ "$image" == true ]] || image=false
+          image_platforms="$(jq -r '[.[] | select(startswith("linux/"))] | join(",")' <<< "$platforms")"
+          if [[ "$image" == true && -z "$image_platforms" ]]; then
+            image_platforms=linux/amd64,linux/arm64
+          fi
+          {
+            echo "platforms=$platforms"
+            echo "image=$image"
+            echo "image-platforms=$image_platforms"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}."
+      - name: Set up Go
+        if: steps.properties.outputs.platforms != '[]'
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # go list reads the module's packages; it builds and runs nothing. The matrix holds names
+      # and directories that are checked against a strict pattern.
+      - name: Find Commands
+        id: commands
+        env:
+          COMMANDS: ${{ inputs.commands }}
+          PLATFORMS: ${{ steps.properties.outputs.platforms }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          if [[ "$PLATFORMS" == '[]' ]]; then
+            echo "binaries=[]" >> "$GITHUB_OUTPUT"
+            echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built."
+            exit 0
+          fi
+          known="$(go tool dist list)"
+          while IFS= read -r platform; do
+            grep -qx -- "$platform" <<< "$known" \
+              || fail "Go doesn't build for $platform, which the custom property go-release-platforms holds."
+          done < <(jq -r '.[]' <<< "$PLATFORMS")
+
+          # Each package main as its directory relative to the root and its import path.
+          mains="$(go list -f '{{if eq .Name "main"}}{{.Dir}} {{.ImportPath}}{{end}}' ./...)" \
+            || fail "go list couldn't load the root module's packages."
+          root="$(pwd)"
+          declare -A paths
+          while read -r dir path; do
+            [[ -z "$dir" ]] && continue
+            dir="${dir#"$root"}"
+            paths[".${dir}"]="$path"
+          done <<< "$mains"
+
+          selected=()
+          if [[ -n "$COMMANDS" ]]; then
+            for command in $COMMANDS; do
+              command="${command%/}"
+              [[ "$command" =~ ^\.(/[A-Za-z0-9._-]+)*$ && ! "$command" =~ /\.\.?(/|$) ]] \
+                || fail "The commands input holds $command, which isn't a directory such as ./cmd/app."
+              [[ -n "${paths[$command]:-}" ]] \
+                || fail "The commands input holds $command, which isn't a package main of the root module."
+              selected+=("$command")
+            done
+          else
+            for command in "${!paths[@]}"; do
+              [[ "$command" =~ (^|/)internal(/|$) ]] && continue
+              [[ "$command" =~ ^\.(/[A-Za-z0-9._-]+)*$ ]] \
+                || fail "The package main in $command has a path outside letters, digits and . _ -; name the commands in the variable GO_RELEASE_COMMANDS."
+              selected+=("$command")
+            done
+          fi
+          if (( ${#selected[@]} == 0 )); then
+            echo "binaries=[]" >> "$GITHUB_OUTPUT"
+            echo "::notice::The root module has no command to ship, so no binaries are built."
+            exit 0
+          fi
+
+          binaries='[]'
+          for command in $(printf '%s\n' "${selected[@]}" | sort); do
+            path="${paths[$command]}"
+            binary="${path##*/}"
+            if [[ "$binary" =~ ^v[0-9]+$ && "$path" == */*/* ]]; then
+              binary="${path%/*}"
+              binary="${binary##*/}"
+            fi
+            [[ "$binary" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+              || fail "The command $command would be named $binary, which isn't letters, digits and . _ -."
+            binaries="$(jq -c --arg package "$command" --arg binary "$binary" --arg version "$VERSION" \
+              --argjson platforms "$PLATFORMS" '. + [$platforms[] | split("/") as [$goos, $goarch]
+                | {name: "\($binary) (\($goos)/\($goarch))", package: $package, binary: $binary,
+                   goos: $goos, goarch: $goarch,
+                   archive: "\($binary)_\($version)_\($goos)_\($goarch).\(if $goos == "windows" then "zip" else "tar.gz" end)"}]' \
+              <<< "$binaries")"
+          done
+          echo "binaries=$binaries" >> "$GITHUB_OUTPUT"
+          echo "::notice::Building $(jq length <<< "$binaries") archive(s) of ${#selected[@]} command(s): ${selected[*]}."
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      - name: Open Draft
+        id: draft
+        uses: $/.github/actions/draft
+        with:
+          mode: open
+          token: ${{ steps.sts.outputs.token }}
+          prerelease: ${{ steps.tag.outputs.prerelease }}
+
+  binaries:
+    name: ${{ matrix.name }}
+    needs: tag
+    if: needs.tag.outputs.binaries != '[]'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 30
+    permissions:
+      contents: read # Check the repository out
+      id-token: write # Sign the attestations, and exchange for the Octo STS token that uploads
+      attestations: write # Store the attestations
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.tag.outputs.binaries) }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Installed with GOTOOLCHAIN=auto, since it may need a newer Go than the repository's; the go
+      # command verifies it against the checksum database.
+      - name: Install cyclonedx-gomod
+        env:
+          GOTOOLCHAIN: auto
+          GOBIN: ${{ runner.temp }}/bin
+        run: |
+          go install "github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@$CYCLONEDX_GOMOD_VERSION"
+          echo "$GOBIN" >> "$GITHUB_PATH"
+      - name: Build Archive
+        id: build
+        env:
+          PACKAGE: ${{ matrix.package }}
+          BINARY: ${{ matrix.binary }}
+          ARCHIVE: ${{ matrix.archive }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+          SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
+          TAG: ${{ github.ref_name }}
+          OUTPUT: ${{ runner.temp }}/release
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          mkdir -p "$OUTPUT"
+          stage="$(mktemp -d)"
+          executable="$BINARY"
+          [[ "$GOOS" == windows ]] && executable="$BINARY.exe"
+          commit="$(git rev-parse HEAD)"
+          go build -trimpath -ldflags "-s -w -X main.version=$TAG -X main.commit=$commit" \
+            -o "$stage/$executable" "$PACKAGE" || fail "go build of $PACKAGE for $GOOS/$GOARCH failed."
+          for file in LICENSE* LICENCE* COPYING* NOTICE* README*; do
+            [[ -f "$file" && ! -L "$file" ]] && cp -- "$file" "$stage/"
+          done
+          touch -h -d "@$SOURCE_DATE_EPOCH" "$stage"/*
+          if [[ "$ARCHIVE" == *.zip ]]; then
+            (cd "$stage" && TZ=UTC zip -q -X -D "$OUTPUT/$ARCHIVE" $(ls -A | LC_ALL=C sort))
+          else
+            tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+              --format=gnu -C "$stage" -cf - . | gzip -9 -n > "$OUTPUT/$ARCHIVE"
+          fi
+          # The SBOM of the binary, from the build information go build embeds in it: exactly the
+          # modules linked for this platform. Its bin mode reads no git repository, which its app
+          # mode does, and can't in a repository of SHA-256 object IDs.
+          cyclonedx-gomod bin -json -std -noserial -notimestamp -version "$TAG" -output "$OUTPUT/$ARCHIVE.cdx.json" \
+            "$stage/$executable" || fail "cyclonedx-gomod couldn't write the SBOM of $PACKAGE."
+          echo "archive=$OUTPUT/$ARCHIVE" >> "$GITHUB_OUTPUT"
+          echo "sbom=$OUTPUT/$ARCHIVE.cdx.json" >> "$GITHUB_OUTPUT"
+          sha256sum "$OUTPUT/$ARCHIVE"
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      - name: Attach Archive
+        uses: $/.github/actions/attach
+        with:
+          path: ${{ steps.build.outputs.archive }}
+          sbom: ${{ steps.build.outputs.sbom }}
+          release-id: ${{ needs.tag.outputs.release-id }}
+          token: ${{ steps.sts.outputs.token }}
+
+  image:
+    name: Image
+    needs: tag
+    if: needs.tag.outputs.image == 'true'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 30
+    permissions:
+      contents: read # Check the repository out
+      id-token: write # Sign the attestations, and exchange for the Octo STS token that uploads
+      attestations: write # Store the attestations
+      packages: write # Push the image to the GitHub Container Registry
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Installed with GOTOOLCHAIN=auto, since they may need a newer Go than the repository's; the
+      # go command verifies them against the checksum database.
+      - name: Install ko and crane
+        env:
+          GOTOOLCHAIN: auto
+          GOBIN: ${{ runner.temp }}/bin
+        run: |
+          go install "github.com/google/ko@$KO_VERSION"
+          go install "github.com/google/go-containerregistry/cmd/crane@$CRANE_VERSION"
+          echo "$GOBIN" >> "$GITHUB_PATH"
+      - name: Find Image
+        id: image
+        env:
+          PACKAGE: ${{ inputs.image-package }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          package="${PACKAGE:-.}"
+          package="${package%/}"
+          [[ "$package" =~ ^\.(/[A-Za-z0-9._-]+)*$ && ! "$package" =~ /\.\.?(/|$) ]] \
+            || fail "The image-package input $package isn't a directory such as ./cmd/server."
+          [[ "$(go list -f '{{.Name}}' "$package")" == main ]] \
+            || fail "The image-package $package isn't a package main of the root module."
+          path="$(go list -f '{{.ImportPath}}' "$package")"
+          binary="${path##*/}"
+          if [[ "$binary" =~ ^v[0-9]+$ && "$path" == */*/* ]]; then
+            binary="${path%/*}"
+            binary="${binary##*/}"
+          fi
+          [[ "$binary" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+            || fail "The image's binary would be named $binary, which isn't letters, digits and . _ -."
+          name="ghcr.io/${REPOSITORY,,}"
+          [[ "$package" != . ]] && name="$name/${binary,,}"
+          {
+            echo "package=$package"
+            echo "binary=$binary"
+            echo "name=$name"
+            echo "file=$RUNNER_TEMP/${binary}_${VERSION}_image.txt"
+          } >> "$GITHUB_OUTPUT"
+      - name: Log in to Registry
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: crane auth login ghcr.io --username "$ACTOR" --password-stdin <<< "$TOKEN"
+      # ko writes an OCI layout without pushing, since it pushes nothing without a tag. crane then
+      # pushes the layout's one index by its digest, so the registry holds the image untagged.
+      - name: Build Image
+        id: build
+        env:
+          KO_DOCKER_REPO: ${{ steps.image.outputs.name }}
+          PACKAGE: ${{ steps.image.outputs.package }}
+          PLATFORMS: ${{ needs.tag.outputs.image-platforms }}
+          CGO_ENABLED: '0'
+          SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
+          KO_DATA_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          LAYOUT: ${{ runner.temp }}/image
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          commit="$(git rev-parse HEAD)"
+          labels="org.opencontainers.image.source=https://github.com/$REPOSITORY"
+          labels+=",org.opencontainers.image.revision=$commit,org.opencontainers.image.version=$TAG"
+          ko build "$PACKAGE" --bare --push=false --oci-layout-path "$LAYOUT" --sbom none \
+            --platform "$PLATFORMS" --image-label "$labels" \
+            --ldflags "-s -w -X main.version=$TAG -X main.commit=$commit" \
+            || fail "ko couldn't build the image of $PACKAGE."
+          digest="$(jq -r 'if (.manifests | length) == 1 then .manifests[0].digest else empty end' \
+            "$LAYOUT/index.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "ko's layout doesn't hold exactly one image."
+          pushed="$(crane push "$LAYOUT" "$KO_DOCKER_REPO@$digest")" \
+            || fail "crane couldn't push the image to $KO_DOCKER_REPO."
+          [[ "$pushed" == "$KO_DOCKER_REPO@$digest" ]] \
+            || fail "The registry holds $pushed, not the $digest ko built."
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "::notice::Pushed $KO_DOCKER_REPO@$digest for $PLATFORMS, untagged."
+      - name: Attest Image
+        uses: actions/attest@v4.1.0
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Write Reference
+        env:
+          NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          FILE: ${{ steps.image.outputs.file }}
+        run: echo "$NAME@$DIGEST" > "$FILE"
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      - name: Attach Reference
+        uses: $/.github/actions/attach
+        with:
+          path: ${{ steps.image.outputs.file }}
+          release-id: ${{ needs.tag.outputs.release-id }}
+          token: ${{ steps.sts.outputs.token }}
+
+  finish:
+    name: Finish
+    needs: [tag, binaries, image]
+    # After the attaching jobs, whether they passed, failed or were skipped: merging moves only text.
+    if: always() && needs.tag.result == 'success'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Exchange for the Octo STS token that writes the draft
+    steps:
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      - name: Finish Draft
+        uses: $/.github/actions/draft
+        with:
+          mode: finish
+          token: ${{ steps.sts.outputs.token }}
+          release-id: ${{ needs.tag.outputs.release-id }}

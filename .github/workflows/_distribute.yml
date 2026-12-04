@@ -1,0 +1,231 @@
+name: Distribute
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and distributes a release once the release manager published
+# it: the caller is the org's workflow template distribute.yml, which runs it on release:
+# published. It runs as part of the caller's run, in the released repository's context.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# The release workflow of the repository's language, _go-release.yml for Go, drafted the release
+# from a tag push: it built, attested and attached the assets, and pushed images by digest only.
+# Publishing makes the release and its assets immutable; this workflow moves the channels that stay
+# mutable, and only for a release it can verify:
+# - Verify checks that the tag is a vMAJOR.MINOR.PATCH version, verifies GitHub's release
+#   attestation of the release, and verifies every asset twice: that the release attestation lists
+#   it, and that the release workflow input signed its provenance at this tag and for the commit
+#   the tag points at. An asset anyone attached by hand, or a draft another workflow wrote, fails.
+# - Image tags each image whose reference the release workflow attached, as
+#   <binary>_<version>_image.txt, with the tag, after verifying the image's attestation in the
+#   registry. It moves latest only when the release is the one GitHub marks as the repository's
+#   latest, so a prerelease, or a patch of an older line, never moves it.
+# - Go Proxy asks proxy.golang.org for the module's new version, so pkg.go.dev lists it without
+#   waiting for someone to fetch it. Library modules, which have no assets, get only this.
+#
+# A broken version is withdrawn by releasing a new patch, and by moving latest off it; the release
+# stays, since it's immutable.
+#
+# Every job only reads the release and talks to GitHub's API, the registry and the module proxy: none
+# checks out or runs the repository's code, and none holds an OIDC token. So they run on standard
+# runners.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   contents: read      # verify: download the release's assets; go-proxy: read go.mod
+#   attestations: read  # verify, image: read the attestations
+#   packages: write     # image: tag the image
+on:
+  workflow_call:
+    inputs:
+      release-workflow:
+        description: >-
+          The workflow that must have signed the assets' provenance: the release workflow of the
+          repository's language, as owner/repository/path.
+        type: string
+        required: false
+        default: actions-fyi/shared-workflows/.github/workflows/_go-release.yml
+
+permissions: {}
+
+env:
+  # Tags the image.
+  # renovate: datasource=go depName=github.com/google/go-containerregistry
+  CRANE_VERSION: v0.22.1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Verify
+    # Downloads and verifies the release; runs none of its code.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # Download the release's assets
+      attestations: read # Read the assets' attestations
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+      images: ${{ steps.assets.outputs.images }}
+    steps:
+      - name: Check Release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          EVENT: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [[ "$EVENT" == release ]] || fail "This workflow distributes published releases; it ran on $EVENT."
+          number='(0|[1-9][0-9]*)'
+          identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          [[ "$TAG" =~ ^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$ ]] \
+            || fail "The tag $TAG isn't vMAJOR.MINOR.PATCH with an optional -prerelease suffix."
+          commit="$(gh api "repos/$REPOSITORY/commits/$TAG" --jq .sha)" \
+            || fail "Couldn't find the commit $TAG points at."
+          gh release verify "$TAG" --repo "$REPOSITORY" \
+            || fail "GitHub's release attestation of $TAG doesn't verify. Immutable releases must be on."
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Verify Assets
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          SIGNER: ${{ inputs.release-workflow }}
+          REPOSITORY: ${{ github.repository }}
+          ASSETS: ${{ runner.temp }}/assets
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [[ "$SIGNER" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$ ]] \
+            || fail "The release-workflow input $SIGNER isn't owner/repository/.github/workflows/file."
+          mkdir -p "$ASSETS"
+          total="$(gh release view "$TAG" --repo "$REPOSITORY" --json assets --jq '.assets | length')" \
+            || fail "Couldn't read the release $TAG."
+          if (( total == 0 )); then
+            echo "images=[]" >> "$GITHUB_OUTPUT"
+            echo "::notice::$TAG has no assets to verify, as a library module's release doesn't."
+            exit 0
+          fi
+          gh release download "$TAG" --repo "$REPOSITORY" --dir "$ASSETS" \
+            || fail "Couldn't download the assets of $TAG."
+          images='[]'
+          count=0
+          shopt -s nullglob
+          for file in "$ASSETS"/*; do
+            name="${file##*/}"
+            gh release verify-asset "$TAG" "$file" --repo "$REPOSITORY" > /dev/null \
+              || fail "$name isn't in the release attestation of $TAG."
+            gh attestation verify "$file" --repo "$REPOSITORY" --signer-workflow "$SIGNER" \
+              --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners \
+              > /dev/null \
+              || fail "$name has no provenance that $SIGNER signed for $TAG at $COMMIT."
+            count=$((count + 1))
+            if [[ "$name" == *_image.txt ]]; then
+              ref="$(head -n 1 "$file")"
+              [[ "$ref" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] \
+                || fail "$name doesn't hold an image reference of the GitHub Container Registry."
+              images="$(jq -c --arg ref "$ref" '. + [$ref]' <<< "$images")"
+            fi
+          done
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "::notice::Verified $count asset(s) of $TAG, signed by $SIGNER at $COMMIT."
+
+  image:
+    name: Image
+    needs: verify
+    if: needs.verify.outputs.images != '[]'
+    # Tags an image in the registry through crane; runs none of the repository's code.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      attestations: read # Read the image's attestation
+      packages: write # Tag the image
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Install crane
+        env:
+          GOBIN: ${{ runner.temp }}/bin
+        run: |
+          go install "github.com/google/go-containerregistry/cmd/crane@$CRANE_VERSION"
+          echo "$GOBIN" >> "$GITHUB_PATH"
+      - name: Log in to Registry
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: crane auth login ghcr.io --username "$ACTOR" --password-stdin <<< "$TOKEN"
+      - name: Tag Images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          IMAGES: ${{ needs.verify.outputs.images }}
+          SIGNER: ${{ inputs.release-workflow }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          latest="$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name 2> /dev/null || true)"
+          while IFS= read -r ref; do
+            name="${ref%@*}"
+            # Only images of this repository: ghcr.io/<owner>/<repository>, or a path below it.
+            [[ "$name" == "ghcr.io/${REPOSITORY,,}" || "$name" == "ghcr.io/${REPOSITORY,,}/"* ]] \
+              || fail "$ref isn't an image of $REPOSITORY."
+            gh attestation verify "oci://$ref" --repo "$REPOSITORY" --signer-workflow "$SIGNER" \
+              --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners \
+              > /dev/null \
+              || fail "$ref has no provenance in the registry that $SIGNER signed for $TAG at $COMMIT."
+            crane tag "$ref" "$TAG" || fail "Couldn't tag $ref as $TAG."
+            if [[ "$latest" == "$TAG" ]]; then
+              crane tag "$ref" latest || fail "Couldn't tag $ref as latest."
+              echo "::notice::Tagged $ref as $TAG and latest."
+            else
+              echo "::notice::Tagged $ref as $TAG; latest stays, since $TAG isn't the latest release${latest:+ ($latest is)}."
+            fi
+          done < <(jq -r '.[]' <<< "$IMAGES")
+
+  go-proxy:
+    name: Go Proxy
+    needs: verify
+    # Reads go.mod through the API and asks the module proxy for one URL.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # Read the module path from go.mod
+    steps:
+      - name: Warm Proxy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          if ! gomod="$(gh api "repos/$REPOSITORY/contents/go.mod?ref=$TAG" \
+              -H 'Accept: application/vnd.github.raw+json' 2> /dev/null)"; then
+            echo "::notice::$TAG has no go.mod at the repository's root, so there is no Go module to announce."
+            exit 0
+          fi
+          module="$(awk '$1 == "module" { gsub(/["`]/, "", $2); print $2; exit }' <<< "$gomod")"
+          [[ "$module" =~ ^[A-Za-z0-9.~_/-]+$ ]] || fail "The root go.mod declares no valid module path."
+          # The proxy's case encoding: each upper case letter becomes ! and the letter in lower case.
+          escaped="$(sed 's/[A-Z]/!\L&/g' <<< "$module")"
+          url="https://proxy.golang.org/$escaped/@v/$TAG.info"
+          info="$(curl -fsS --retry 5 --retry-all-errors --retry-delay 15 "$url")" \
+            || fail "proxy.golang.org didn't serve $module@$TAG."
+          echo "::notice::proxy.golang.org serves $module@$TAG: $info"
