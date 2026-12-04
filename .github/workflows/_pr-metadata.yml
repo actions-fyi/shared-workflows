@@ -340,7 +340,7 @@ jobs:
       - name: Classify
         id: claude
         if: steps.labels.outputs.labels != '[]'
-        uses: anthropics/claude-code-action@v1.0.292
+        uses: anthropics/claude-code-action@v1.0.293
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
@@ -422,7 +422,7 @@ jobs:
       # Read-only: Claude returns the title as structured output, and the apply job applies it.
       - name: Write Title
         id: claude
-        uses: anthropics/claude-code-action@v1.0.292
+        uses: anthropics/claude-code-action@v1.0.293
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
@@ -628,7 +628,7 @@ jobs:
           }' "${types[@]}")" >> "$GITHUB_OUTPUT"
       - name: Review Level
         id: claude
-        uses: anthropics/claude-code-action@v1.0.292
+        uses: anthropics/claude-code-action@v1.0.293
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
@@ -822,7 +822,7 @@ jobs:
       # once the screen passed.
       - name: Write Description
         id: claude
-        uses: anthropics/claude-code-action@v1.0.292
+        uses: anthropics/claude-code-action@v1.0.293
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
