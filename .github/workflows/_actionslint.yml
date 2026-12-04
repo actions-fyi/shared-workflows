@@ -27,7 +27,7 @@ permissions: {}
 jobs:
   changes:
     name: Changed Workflows
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
     permissions:
       contents: read # Compare the changes against the base
     outputs:

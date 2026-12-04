@@ -59,9 +59,8 @@ jobs:
         && contains(fromJSON('["OWNER","MEMBER"]'), github.event.review.author_association)) ||
       (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude'))
         && contains(fromJSON('["OWNER","MEMBER"]'), github.event.issue.author_association))
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: read # Read the issue and its comments
       pull-requests: read # Read the pull request's reviews and review comments
     steps:

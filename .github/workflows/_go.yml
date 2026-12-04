@@ -1162,7 +1162,6 @@ jobs:
       ${{ !cancelled() && github.event_name == 'pull_request'
       && needs.project.outputs.check == 'true' && needs.api.result == 'success' }}
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       pull-requests: read # Read the pull request's title
     uses: $/.github/workflows/_api-level.yml
     with:

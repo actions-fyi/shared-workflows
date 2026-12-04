@@ -20,8 +20,7 @@ name: Relay Title Edit
 # Under pull_request, fork pull requests get no secrets and a read-only token, so this only relays.
 # Their first-time contributors' runs wait for approval, like every other pull_request run.
 #
-# The calling job must grant what the relay job declares, or the call fails before anything runs:
-#   contents: read  # the egress firewall reads .github/egress-firewall.yaml
+# The relay job needs no permissions, so the calling job can grant none.
 on:
   workflow_call:
 
@@ -34,14 +33,13 @@ jobs:
       github.event_name == 'pull_request'
       && github.event.action == 'edited'
       && github.event.changes.title != null
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Runs only its own shell steps; nothing from the pull request runs here
     timeout-minutes: 5
     # Edits in quick succession relay once, for the last of them; the re-run reads the title then.
     concurrency:
       group: title-edit-${{ github.event.pull_request.number }}
       cancel-in-progress: true
-    permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+    permissions: {}
     steps:
       - name: Relay Title Edit
         run: echo "::notice::The title changed; PR Metadata re-runs Lint Metadata."

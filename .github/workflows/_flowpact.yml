@@ -511,7 +511,7 @@ jobs:
       && contains(fromJSON('["success","failure"]'), needs.check.result)
       && github.event_name == 'push'
       && github.repository_owner == 'actions-fyi'
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
     # One group for every job that opens, comments on or closes an issue or a pull request, in any
     # workflow, so they never act on the same issue at once, and never open two. queue: max lets
     # the others wait their turn instead of replacing each other.
@@ -519,7 +519,6 @@ jobs:
       group: issues-and-pull-requests
       queue: max
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       issues: write # Open, comment on and close the issue
     steps:
       - name: Report or Resolve Issue

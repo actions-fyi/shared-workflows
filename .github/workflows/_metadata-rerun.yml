@@ -36,7 +36,6 @@ name: Re-run Lint Metadata
 #
 # The calling job must grant what the rerun job declares, or the call fails before anything runs:
 #   actions: write   # read the relay run's jobs; re-run the Lint Metadata runs
-#   contents: read   # the egress firewall reads .github/egress-firewall.yaml
 on:
   workflow_call:
 
@@ -56,14 +55,13 @@ jobs:
     if: >-
       github.event.workflow_run.event == 'pull_request'
       && github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
     timeout-minutes: 5
     # Edits in quick succession re-run the check once, for the last of them.
     concurrency:
       group: metadata-rerun-${{ github.event.workflow_run.head_sha }}
       cancel-in-progress: true
     permissions:
-      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       actions: write # Read the relay run's jobs; re-run the Lint Metadata runs and API Level jobs
     steps:
       - name: Re-run Lint Metadata
