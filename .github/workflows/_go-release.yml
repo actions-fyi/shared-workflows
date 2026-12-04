@@ -286,6 +286,9 @@ jobs:
           fi
 
           binaries='[]'
+          # A binary's name names its archives, so two commands of one name would upload the same
+          # assets and replace each other's.
+          declare -A names
           for command in $(printf '%s\n' "${selected[@]}" | sort); do
             path="${paths[$command]}"
             binary="${path##*/}"
@@ -295,6 +298,9 @@ jobs:
             fi
             [[ "$binary" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
               || fail "The command $command would be named $binary, which isn't letters, digits and . _ -."
+            [[ -z "${names[$binary]:-}" ]] \
+              || fail "The commands ${names[$binary]} and $command would both be named $binary; name the ones to ship in the variable GO_RELEASE_COMMANDS."
+            names[$binary]="$command"
             binaries="$(jq -c --arg package "$command" --arg binary "$binary" --arg version "$VERSION" \
               --argjson platforms "$PLATFORMS" '. + [$platforms[] | split("/") as [$goos, $goarch]
                 | {name: "\($binary) (\($goos)/\($goarch))", package: $package, binary: $binary,
