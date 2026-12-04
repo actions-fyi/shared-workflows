@@ -33,7 +33,7 @@ jobs:
       github.event_name == 'pull_request'
       && github.event.action == 'edited'
       && github.event.changes.title != null
-    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
+    runs-on: ubuntu-24.04 # Runs only its own shell steps; nothing from the pull request runs here
     timeout-minutes: 5
     # Edits in quick succession relay once, for the last of them; the re-run reads the title then.
     concurrency:

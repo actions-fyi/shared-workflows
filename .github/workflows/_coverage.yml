@@ -111,7 +111,7 @@ jobs:
           && github.event.workflow_run.head_branch == github.event.repository.default_branch
         )
       )
-    runs-on: ubuntu-24.04 # Not the firewall runner; see .github/egress-firewall.yaml
+    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
     timeout-minutes: 5
     permissions:
       actions: read # List the run's artifacts
