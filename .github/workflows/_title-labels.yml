@@ -87,7 +87,7 @@ env:
 jobs:
   labels:
     name: Sync Labels
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     timeout-minutes: 5
     # One at a time per pull request, from either caller; each reads the latest title.
     concurrency:

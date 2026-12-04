@@ -417,7 +417,7 @@ jobs:
     name: Apply Labels and Type
     needs: classify
     if: needs.classify.outputs.result != ''
-    runs-on: ubuntu-24.04 # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
     timeout-minutes: 5
     concurrency:
       group: auto-label-apply-${{ github.event.issue.number }}
