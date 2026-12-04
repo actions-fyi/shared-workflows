@@ -137,7 +137,6 @@ jobs:
       id-token: write # Exchange for the Octo STS token that writes the draft
     outputs:
       version: ${{ steps.tag.outputs.version }}
-      prerelease: ${{ steps.tag.outputs.prerelease }}
       epoch: ${{ steps.tag.outputs.epoch }}
       binaries: ${{ steps.commands.outputs.binaries }}
       image: ${{ steps.properties.outputs.image }}
