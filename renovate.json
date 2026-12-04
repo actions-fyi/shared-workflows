@@ -6,6 +6,13 @@
       "description": "_flowpact.yml runs the flowpact action and the CLI release of the same version, so update both together",
       "matchPackageNames": ["ciatlas/flowpact"],
       "groupName": "flowpact"
+    },
+    {
+      "description": "The Go fixtures depend on each other through made-up example.com modules that no registry has, so their lookup can only fail",
+      "matchManagers": ["gomod"],
+      "matchFileNames": [".github/fixtures/**"],
+      "matchDepNames": ["example.com/**"],
+      "enabled": false
     }
   ]
 }
