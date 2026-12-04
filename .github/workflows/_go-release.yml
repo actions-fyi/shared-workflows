@@ -524,6 +524,9 @@ jobs:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+          # A storage record needs artifact-metadata: write, which no job holds; without it,
+          # actions/attest only warns. Distribute tags the image, so the record would be stale.
+          create-storage-record: false
       - name: Write Reference
         env:
           NAME: ${{ steps.image.outputs.name }}
