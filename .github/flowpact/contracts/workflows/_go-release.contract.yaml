@@ -37,7 +37,7 @@ uses:
       release-id: ${{ needs.tag.outputs.release-id }}
       token: ${{ steps.sts.outputs.token }}
   - job: image
-    step: '#10'
+    step: '#11'
     uses: .github/actions/attach
     with:
       path: ${{ steps.image.outputs.file }}
