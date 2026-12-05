@@ -530,11 +530,13 @@ jobs:
             "$LAYOUT/index.json")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "ko's layout doesn't hold exactly one image."
           # ko builds only the platforms its base image has, and skips the others without an
-          # error. The image's platforms, from its index, or from its config for a single platform;
+          # error. The image's platforms, from its index (or a Docker manifest list), or from its
+          # config for a single platform;
           # arm64's v8 is its only version, which bases name or not.
           blob() { cat "$LAYOUT/blobs/sha256/${1#sha256:}"; }
           platform='"\(.os)/\(.architecture)\(if .variant and .variant != "v8" then "/\(.variant)" else "" end)"'
-          if [[ "$(jq -r .manifests[0].mediaType "$LAYOUT/index.json")" == *index* ]]; then
+          media_type="$(jq -r .manifests[0].mediaType "$LAYOUT/index.json")"
+          if [[ "$media_type" == *image.index* || "$media_type" == *manifest.list* ]]; then
             built="$(blob "$digest" | jq -r ".manifests[].platform | $platform")"
           else
             built="$(blob "$(blob "$digest" | jq -r .config.digest)" | jq -r "$platform")"
