@@ -48,7 +48,8 @@ name: Release
 # - Custom properties, typed, which only org owners set, read from the event's repository object
 #   (GitHub documents custom_properties there for push and release events). So a re-run sees the
 #   properties as they were at the tag push; to release with others, push a new tag.
-#   - go-release-platforms, a multi select of GOOS/GOARCH pairs such as linux/amd64: the binaries'
+#   - go-release-platforms, a multi select of GOOS/GOARCH pairs such as linux/amd64, and for 32-bit
+#     ARM GOOS/arm/v5, v6 or v7, which sets GOARM, as OCI names the platform: the binaries'
 #     platforms, and, of those, the linux ones are the image's. Without any, no binaries are built,
 #     and the image is built for linux/amd64 and linux/arm64.
 #   - go-release-image, true or false: whether to build the image.
@@ -63,12 +64,15 @@ name: Release
 # Names:
 # - A binary is named after its package, as go build names it: the last element of the import
 #   path, or the one before a major version suffix. Its archive is
-#   <binary>_<version>_<goos>_<goarch>.tar.gz or .zip, where the version is the tag without its v.
+#   <binary>_<version>_<goos>_<goarch>.tar.gz or .zip, where the version is the tag without its v,
+#   and goarch carries a 32-bit ARM version, such as linux_armv6.
 # - The image is ghcr.io/<owner>/<repository> for the root package, and
 #   ghcr.io/<owner>/<repository>/<binary> for another one, in lower case. ko puts the binary at
 #   /ko-app/<binary>, the image's entrypoint; ko reads the repository's .ko.yaml, such as its base
-#   image. OpenBao, which loads plugins from such images, takes the binary's path from the
-#   entrypoint, so binary_name needs no setting there.
+#   image. ko builds only the platforms the base image has: its default, cgr.dev/chainguard/static,
+#   has linux/amd64 and linux/arm64, so another platform needs a base image with it, and the job
+#   fails rather than push an image without one. OpenBao, which loads plugins from such images,
+#   takes the binary's path from the entrypoint, so binary_name needs no setting there.
 # - The image's reference is attached as <binary>_<version>_image.txt.
 #
 # Tokens:
@@ -205,8 +209,16 @@ jobs:
           platforms="$(jq -c '(.["go-release-platforms"] // [])
             | if type == "array" then . elif type == "string" then [.] else [] end' <<< "$PROPERTIES")"
           while IFS= read -r platform; do
-            [[ "$platform" =~ ^[a-z0-9]+/[a-z0-9]+$ ]] \
-              || fail "The custom property go-release-platforms holds $platform, which isn't a GOOS/GOARCH pair."
+            [[ "$platform" =~ ^[a-z0-9]+/[a-z0-9]+(/v[0-9]+)?$ ]] \
+              || fail "The custom property go-release-platforms holds $platform, which isn't GOOS/GOARCH, or GOOS/arm/vN."
+            IFS=/ read -r goos goarch variant <<< "$platform"
+            # 32-bit ARM builds for one ARM version, which GOARM sets and Go would otherwise default.
+            if [[ "$goarch" == arm ]]; then
+              [[ "$variant" =~ ^v[567]$ ]] \
+                || fail "The custom property go-release-platforms holds $platform; 32-bit ARM needs its version, $goos/arm/v5, v6 or v7."
+            elif [[ -n "$variant" ]]; then
+              fail "The custom property go-release-platforms holds $platform; only arm takes a version."
+            fi
           done < <(jq -r '.[]' <<< "$platforms")
           image="$(jq -r '(.["go-release-image"] // false) | tostring' <<< "$PROPERTIES")"
           [[ "$image" == true ]] || image=false
@@ -246,8 +258,9 @@ jobs:
           fi
           known="$(go tool dist list)"
           while IFS= read -r platform; do
-            grep -qx -- "$platform" <<< "$known" \
-              || fail "Go doesn't build for $platform, which the custom property go-release-platforms holds."
+            IFS=/ read -r goos goarch _ <<< "$platform"
+            grep -qx -- "$goos/$goarch" <<< "$known" \
+              || fail "Go doesn't build for $goos/$goarch, which the custom property go-release-platforms holds."
           done < <(jq -r '.[]' <<< "$PLATFORMS")
 
           # Each package main as its directory relative to the root and its import path.
@@ -302,10 +315,11 @@ jobs:
               || fail "The commands ${names[$binary]} and $command would both be named $binary; name the ones to ship in the variable GO_RELEASE_COMMANDS."
             names[$binary]="$command"
             binaries="$(jq -c --arg package "$command" --arg binary "$binary" --arg version "$VERSION" \
-              --argjson platforms "$PLATFORMS" '. + [$platforms[] | split("/") as [$goos, $goarch]
-                | {name: "\($binary) (\($goos)/\($goarch))", package: $package, binary: $binary,
-                   goos: $goos, goarch: $goarch,
-                   archive: "\($binary)_\($version)_\($goos)_\($goarch).\(if $goos == "windows" then "zip" else "tar.gz" end)"}]' \
+              --argjson platforms "$PLATFORMS" '. + [$platforms[] | . as $platform
+                | split("/") as [$goos, $goarch, $variant] | ($variant // "") as $variant
+                | {name: "\($binary) (\($platform))", package: $package, binary: $binary,
+                   goos: $goos, goarch: $goarch, goarm: ($variant | ltrimstr("v")),
+                   archive: "\($binary)_\($version)_\($goos)_\($goarch)\($variant).\(if $goos == "windows" then "zip" else "tar.gz" end)"}]' \
               <<< "$binaries")"
           done
           echo "binaries=$binaries" >> "$GITHUB_OUTPUT"
@@ -365,6 +379,8 @@ jobs:
           ARCHIVE: ${{ matrix.archive }}
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          # Empty, and so unset, except for 32-bit ARM.
+          GOARM: ${{ matrix.goarm }}
           CGO_ENABLED: '0'
           SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
           TAG: ${{ github.ref_name }}
@@ -380,7 +396,8 @@ jobs:
           [[ "$GOOS" == windows ]] && executable="$BINARY.exe"
           commit="$(git rev-parse HEAD)"
           go build -trimpath -ldflags "-s -w -X main.version=$TAG -X main.commit=$commit" \
-            -o "$stage/$executable" "$PACKAGE" || fail "go build of $PACKAGE for $GOOS/$GOARCH failed."
+            -o "$stage/$executable" "$PACKAGE" \
+            || fail "go build of $PACKAGE for $GOOS/$GOARCH${GOARM:+/v$GOARM} failed."
           for file in LICENSE* LICENCE* COPYING* NOTICE* README*; do
             [[ -f "$file" && ! -L "$file" ]] && cp -- "$file" "$stage/"
           done
@@ -512,6 +529,22 @@ jobs:
           digest="$(jq -r 'if (.manifests | length) == 1 then .manifests[0].digest else empty end' \
             "$LAYOUT/index.json")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "ko's layout doesn't hold exactly one image."
+          # ko builds only the platforms its base image has, and skips the others without an
+          # error. The image's platforms, from its index (or a Docker manifest list), or from its
+          # config for a single platform;
+          # arm64's v8 is its only version, which bases name or not.
+          blob() { cat "$LAYOUT/blobs/sha256/${1#sha256:}"; }
+          platform='"\(.os)/\(.architecture)\(if .variant and .variant != "v8" then "/\(.variant)" else "" end)"'
+          media_type="$(jq -r .manifests[0].mediaType "$LAYOUT/index.json")"
+          if [[ "$media_type" == *image.index* || "$media_type" == *manifest.list* ]]; then
+            built="$(blob "$digest" | jq -r ".manifests[].platform | $platform")"
+          else
+            built="$(blob "$(blob "$digest" | jq -r .config.digest)" | jq -r "$platform")"
+          fi
+          for wanted in ${PLATFORMS//,/ }; do
+            grep -qx -- "$wanted" <<< "$built" \
+              || fail "The base image has no $wanted, so ko couldn't build the image for it. Choose a base image with it in the repository's .ko.yaml, or leave it out of go-release-platforms."
+          done
           pushed="$(crane push "$LAYOUT" "$KO_DOCKER_REPO@$digest")" \
             || fail "crane couldn't push the image to $KO_DOCKER_REPO."
           [[ "$pushed" == "$KO_DOCKER_REPO@$digest" ]] \

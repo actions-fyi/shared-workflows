@@ -21,4 +21,4 @@ matrixShapes:
     keys: [name, directory, modules, workspace, version-file, task-tool]
   # _go-release.yml's tag job builds one entry per command and platform; see its Find Commands step.
   .github/workflows/_go-release.yml#binaries:
-    keys: [name, package, binary, goos, goarch, archive]
+    keys: [name, package, binary, goos, goarch, goarm, archive]
