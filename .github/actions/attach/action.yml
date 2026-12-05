@@ -1,0 +1,95 @@
+name: Attach Release Asset
+description: >-
+  Attests a file with build provenance, and with an SBOM when one is given, and uploads it to a
+  draft release, replacing an asset of the same name.
+# A composite action of actions-fyi/shared-workflows, shared by the release workflows and the
+# packaging workflows of every language. They call it with `$/.github/actions/attach`, which
+# resolves to this repository at the commit of the calling workflow.
+#
+# It runs in the job that built the file: release assets are never handed from one job to another
+# as workflow artifacts, so the attestation names the job that built the file, and nothing between
+# the build and the upload could swap it.
+#
+# - Provenance: actions/attest, with the file as its subject, in the repository's attestations.
+# - SBOM: when the sbom input names a file, a second attestation with that SBOM as its predicate.
+# - Upload: to the draft whose id the release-id input holds, by id rather than by tag, since a tag
+#   can have several drafts until the run's finish merges them. An asset of the same name is
+#   deleted first, so a re-run of a failed job replaces what its first attempt uploaded. A draft
+#   is mutable until it's published; once published, the release and its assets are immutable.
+#
+# The calling job must grant id-token: write and attestations: write, which actions/attest needs.
+# The token input must be able to write the repository's releases: the release workflows get one
+# from Octo STS, and their jobs hold only contents: read.
+inputs:
+  path:
+    description: The file to attest and attach. Its name becomes the asset's name.
+    required: true
+  sbom:
+    description: An SBOM of the file, in SPDX or CycloneDX JSON, to attest as well. Empty for none.
+    required: false
+    default: ''
+  release-id:
+    description: The id of the draft release to attach the file to.
+    required: true
+  token:
+    description: A token that can write the repository's releases.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check File
+      id: file
+      shell: bash
+      env:
+        FILE: ${{ inputs.path }}
+        SBOM: ${{ inputs.sbom }}
+        RELEASE_ID: ${{ inputs.release-id }}
+      run: |
+        fail() {
+          echo "::error::$1"
+          exit 1
+        }
+        [[ -f "$FILE" && ! -L "$FILE" ]] || fail "$FILE isn't a regular file."
+        [[ -z "$SBOM" || ( -f "$SBOM" && ! -L "$SBOM" ) ]] || fail "The SBOM $SBOM isn't a regular file."
+        [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "The release-id input must be a release's id."
+        # GitHub renames an asset whose name holds other characters, which would make --clobber
+        # miss the asset an earlier attempt uploaded.
+        name="${FILE##*/}"
+        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+          || fail "The asset name $name must be letters, digits and . _ -, starting with a letter or digit."
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+    - name: Attest Provenance
+      uses: actions/attest@v4.1.0
+      with:
+        subject-path: ${{ inputs.path }}
+    - name: Attest SBOM
+      if: inputs.sbom != ''
+      uses: actions/attest@v4.1.0
+      with:
+        subject-path: ${{ inputs.path }}
+        sbom-path: ${{ inputs.sbom }}
+    - name: Upload Asset
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        FILE: ${{ inputs.path }}
+        NAME: ${{ steps.file.outputs.name }}
+        RELEASE_ID: ${{ inputs.release-id }}
+        REPOSITORY: ${{ github.repository }}
+      run: |
+        fail() {
+          echo "::error::$1"
+          exit 1
+        }
+        existing="$(gh api "repos/$REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --paginate \
+          --jq '.[] | select(.name == env.NAME) | .id')" \
+          || fail "Couldn't list the assets of the draft $RELEASE_ID."
+        for id in $existing; do
+          gh api --method DELETE "repos/$REPOSITORY/releases/assets/$id" \
+            || fail "Couldn't delete the earlier $NAME of the draft $RELEASE_ID."
+          echo "::notice::Replaced the $NAME an earlier attempt uploaded."
+        done
+        gh api --method POST \
+          "https://uploads.github.com/repos/$REPOSITORY/releases/$RELEASE_ID/assets?name=$NAME" \
+          -H 'Content-Type: application/octet-stream' --input "$FILE" --jq .browser_download_url \
+          || fail "Couldn't upload $NAME to the draft $RELEASE_ID."

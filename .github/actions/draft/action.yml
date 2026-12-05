@@ -1,0 +1,157 @@
+name: Draft Release
+description: >-
+  Finds or creates the draft release of a tag, or, at the end of a release run, merges the notes
+  of other drafts of the same tag into it and deletes them.
+# A composite action of actions-fyi/shared-workflows, shared by the release workflows of every
+# language, _go-release.yml first. They call it with `$/.github/actions/draft`, which resolves to
+# this repository at the commit of the calling workflow, never to the repository being released.
+#
+# A release run starts from a tag push, and the release manager publishes the draft by hand; no
+# workflow ever publishes one. GitHub runs no workflow when a draft is created or edited, so a
+# draft the release manager wrote can only contribute its notes.
+#
+# open, at the start of the run, outputs the id of the draft every later job attaches to:
+# - Lists the releases and keeps the drafts of the tag. The by-tag endpoint skips drafts, so a
+#   draft can only be found from the list.
+# - Takes the oldest of them: a draft the release manager wrote before pushing the tag, or the one
+#   an earlier attempt of the run created, so a re-run attaches to the same draft.
+# - Without one, creates a draft named after the tag, with GitHub's generated notes.
+# - Sets the draft's prerelease flag from the input, so a tag decides it, not the hand-made draft.
+#   A found draft without notes gets the generated ones; notes already written are kept.
+# - Fails when the tag already has a published release: a published release is immutable, so the
+#   run could attach nothing to it.
+#
+# finish, after every job that attaches: other drafts of the tag, such as one the release manager
+# wrote after the tag push, are merged into the run's draft and deleted. Their notes go above the
+# run's own, oldest first; a draft without notes, or with notes the run's draft already holds, adds
+# nothing. Only text moves: assets attached to another draft are deleted with it.
+#
+# The token must be able to write the repository's releases. The release workflows get it from
+# Octo STS, never from GITHUB_TOKEN: a draft GITHUB_TOKEN created is reported not to start the
+# release: published workflows when a person publishes it.
+inputs:
+  mode:
+    description: open, to find or create the draft; finish, to merge and delete the other drafts.
+    required: true
+  token:
+    description: A token that can write the repository's releases.
+    required: true
+  tag:
+    description: The tag the release is for.
+    required: false
+    default: ${{ github.ref_name }}
+  prerelease:
+    description: In open mode, whether the release is a prerelease, true or false.
+    required: false
+    default: 'false'
+  release-id:
+    description: In finish mode, the id of the run's draft, which open output.
+    required: false
+    default: ''
+outputs:
+  release-id:
+    description: In open mode, the id of the draft.
+    value: ${{ steps.draft.outputs.release-id }}
+runs:
+  using: composite
+  steps:
+    - name: Find or Create Draft
+      id: draft
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        MODE: ${{ inputs.mode }}
+        TAG: ${{ inputs.tag }}
+        PRERELEASE: ${{ inputs.prerelease }}
+        RELEASE_ID: ${{ inputs.release-id }}
+        REPOSITORY: ${{ github.repository }}
+      run: |
+        fail() {
+          echo "::error::$1"
+          exit 1
+        }
+        [[ -n "$TAG" ]] || fail "The tag input is empty."
+        [[ -n "$GH_TOKEN" ]] || fail "The token input is empty."
+
+        # The releases of the tag as {id, draft, body}, oldest first. Every page is read: one page
+        # holds at most 100 releases, and the list is newest first. It runs in a command
+        # substitution, so it returns instead of failing, and the caller fails.
+        releases() {
+          local page=1 batch all='[]'
+          while :; do
+            batch="$(gh api "repos/$REPOSITORY/releases?per_page=100&page=$page")" || return 1
+            all="$(jq -c --argjson all "$all" --arg tag "$TAG" \
+              '$all + [.[] | select(.tag_name == $tag) | {id, draft, body: (.body // "")}]' \
+              <<< "$batch")"
+            [[ "$(jq length <<< "$batch")" -lt 100 ]] && break
+            page=$((page + 1))
+          done
+          jq -c 'sort_by(.id)' <<< "$all"
+        }
+
+        case "$MODE" in
+          open)
+            [[ "$PRERELEASE" == true || "$PRERELEASE" == false ]] \
+              || fail "The prerelease input must be true or false."
+            all="$(releases)" || fail "Couldn't list the releases of $REPOSITORY."
+            if [[ "$(jq '[.[] | select(.draft | not)] | length' <<< "$all")" -gt 0 ]]; then
+              fail "$TAG already has a published release, which is immutable. Release a new version instead."
+            fi
+            id="$(jq -r '[.[] | select(.draft)][0].id // empty' <<< "$all")"
+            if [[ -z "$id" ]]; then
+              id="$(jq -n --arg tag "$TAG" --argjson prerelease "$PRERELEASE" \
+                '{tag_name: $tag, name: $tag, draft: true, prerelease: $prerelease,
+                  generate_release_notes: true}' \
+                | gh api --method POST "repos/$REPOSITORY/releases" --input - --jq .id)" \
+                || fail "Couldn't create the draft of $TAG."
+              echo "::notice::Created the draft of $TAG, with generated notes."
+            else
+              body="$(jq -r --argjson id "$id" '.[] | select(.id == $id) | .body' <<< "$all")"
+              request="$(jq -n --argjson prerelease "$PRERELEASE" '{prerelease: $prerelease}')"
+              if [[ -z "${body//[[:space:]]/}" ]]; then
+                notes="$(jq -n --arg tag "$TAG" '{tag_name: $tag}' \
+                  | gh api --method POST "repos/$REPOSITORY/releases/generate-notes" --input - --jq .body)" \
+                  || fail "Couldn't generate the notes of $TAG."
+                request="$(jq -c --arg body "$notes" '. + {body: $body}' <<< "$request")"
+                echo "::notice::Found the draft of $TAG without notes, and gave it the generated ones."
+              else
+                echo "::notice::Found the draft of $TAG, and kept its notes."
+              fi
+              gh api --method PATCH "repos/$REPOSITORY/releases/$id" --input - <<< "$request" > /dev/null \
+                || fail "Couldn't update the draft of $TAG."
+            fi
+            echo "release-id=$id" >> "$GITHUB_OUTPUT"
+            ;;
+          finish)
+            [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "The release-id input must be a release's id."
+            all="$(releases)" || fail "Couldn't list the releases of $REPOSITORY."
+            jq -e --argjson id "$RELEASE_ID" 'any(.[]; .id == $id and .draft)' <<< "$all" > /dev/null \
+              || fail "The draft $RELEASE_ID of $TAG no longer exists, or was published during the run."
+            others="$(jq -c --argjson id "$RELEASE_ID" '[.[] | select(.draft and .id != $id)]' <<< "$all")"
+            if [[ "$(jq length <<< "$others")" -eq 0 ]]; then
+              echo "::notice::$TAG has no other draft."
+              exit 0
+            fi
+            body="$(jq -r --argjson id "$RELEASE_ID" '.[] | select(.id == $id) | .body' <<< "$all")"
+            merged=""
+            while IFS= read -r other; do
+              text="$(jq -r .body <<< "$other")"
+              [[ -z "${text//[[:space:]]/}" ]] && continue
+              [[ "$body" == *"$text"* || "$merged" == *"$text"* ]] && continue
+              merged+="$text"$'\n\n'
+            done < <(jq -c '.[]' <<< "$others")
+            if [[ -n "$merged" ]]; then
+              jq -n --arg body "$merged$body" '{body: $body}' \
+                | gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" --input - > /dev/null \
+                || fail "Couldn't merge the notes into the draft of $TAG."
+            fi
+            while IFS= read -r id; do
+              gh api --method DELETE "repos/$REPOSITORY/releases/$id" > /dev/null \
+                || fail "Couldn't delete the draft $id of $TAG."
+            done < <(jq -r '.[].id' <<< "$others")
+            echo "::notice::Merged $(jq length <<< "$others") other draft(s) of $TAG into this one, and deleted them."
+            ;;
+          *)
+            fail "The mode input must be open or finish."
+            ;;
+        esac
