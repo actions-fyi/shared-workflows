@@ -33,7 +33,7 @@ consumers:
     reads: []
   - from: .github/workflows/_go-release.yml
     job: image
-    step: '#10'
+    step: '#11'
     passes:
       - path
       - release-id

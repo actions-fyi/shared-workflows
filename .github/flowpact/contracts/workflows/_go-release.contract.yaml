@@ -19,6 +19,11 @@ interface:
       required: false
       default: ''
       description: The package of the root module the image is built from, as a directory such as ./cmd/server, when the custom property go-release-image is true. Empty for the root package.
+  secrets:
+    DOCKERHUB_TOKEN:
+      required: false
+    DOCKERHUB_USERNAME:
+      required: false
   outputs: {}
 uses:
   - job: binaries
@@ -37,7 +42,7 @@ uses:
       release-id: ${{ needs.tag.outputs.release-id }}
       token: ${{ steps.sts.outputs.token }}
   - job: image
-    step: '#10'
+    step: '#11'
     uses: .github/actions/attach
     with:
       path: ${{ steps.image.outputs.file }}
