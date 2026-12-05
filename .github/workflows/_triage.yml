@@ -410,7 +410,10 @@ jobs:
               type: types.some((t) => t.name === answer?.type) ? answer.type : '',
             };
             core.notice(`${env.MODEL} suggests the labels ${result.labels.join(', ') || '(none)'} and the type ${result.type || '(none)'}.`);
-            core.setOutput('result', JSON.stringify(result));
+            // Returned, not set with core.setOutput: github-script writes the script's return value
+            // to the output result after the script, JSON-encoded, so a result set by hand is
+            // overwritten. An early return leaves it empty, and the apply job then doesn't run.
+            return result;
 
   # Runs no agent and holds no key. Applies the labels and the type; see the top.
   apply:
