@@ -77,8 +77,8 @@ remotes:
         id-token: write
         pull-requests: write
         issues: write
-  actions/attest@v4.1.0:
-    sha: 59d89421af93a897026c735860bf21b6eb4f7b26
+  actions/attest@v4.2.2:
+    sha: 1e69f48acb82d1966a394da916b4c1698aa569d6
     kind: action
     using: node24
     inputs:

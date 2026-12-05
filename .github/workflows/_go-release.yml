@@ -519,7 +519,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "::notice::Pushed $KO_DOCKER_REPO@$digest for $PLATFORMS, untagged."
       - name: Attest Image
-        uses: actions/attest@v4.1.0
+        uses: actions/attest@v4.2.2
         with:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.build.outputs.digest }}
