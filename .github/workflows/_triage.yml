@@ -296,15 +296,17 @@ jobs:
             const user = `BEGIN\nTitle: ${issue.title}\n\n${body}\nEND`;
 
             // Posts JSON, retried on rate limits, server errors and network failures. Returns the
-            // answer, or undefined after a warning.
+            // answer, or undefined after a warning. A body may be a function, called for each
+            // attempt, for a body that can't be sent twice; what it throws isn't retried.
             const post = async (url, headers, body) => {
               for (let attempt = 1; ; attempt++) {
+                const payload = typeof body === 'function' ? await body() : body;
                 let retry = false;
                 try {
                   const res = await fetch(url, {
                     method: 'POST',
                     headers: { 'content-type': 'application/json', ...headers },
-                    body: JSON.stringify(body),
+                    body: JSON.stringify(payload),
                     signal: AbortSignal.timeout(120000),
                   });
                   if (res.ok) return await res.json();
@@ -324,23 +326,27 @@ jobs:
 
             // The anthropic format's credential: the key, or an access token federated from the
             // job's GitHub OIDC token, fetched just before the call so it can't expire first.
+            // Anthropic accepts each GitHub OIDC token only once, by its jti claim, so every
+            // attempt of the exchange gets a new one: a retry with the same token would fail as a
+            // replay.
             let credential = { 'x-api-key': env.LLM_API_KEY };
             if (federation.rule) {
-              let assertion;
+              let grant;
               try {
-                assertion = await core.getIDToken(env.FEDERATION_AUDIENCE);
+                grant = await post(`${base}/v1/oauth/token`, {}, async () => ({
+                  grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                  assertion: await core.getIDToken(env.FEDERATION_AUDIENCE),
+                  federation_rule_id: federation.rule,
+                  organization_id: federation.organization,
+                  ...(federation.serviceAccount ? { service_account_id: federation.serviceAccount } : {}),
+                  ...(federation.workspace ? { workspace_id: federation.workspace } : {}),
+                }));
               } catch (error) {
+                // Only getting the GitHub OIDC token throws here; post() catches the exchange's
+                // own failures.
                 core.setFailed(`Couldn't get a GitHub OIDC token; the calling job must grant id-token: write. ${error.message}`);
                 return;
               }
-              const grant = await post(`${base}/v1/oauth/token`, {}, {
-                grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-                assertion,
-                federation_rule_id: federation.rule,
-                organization_id: federation.organization,
-                ...(federation.serviceAccount ? { service_account_id: federation.serviceAccount } : {}),
-                ...(federation.workspace ? { workspace_id: federation.workspace } : {}),
-              });
               const token = grant?.access_token;
               if (typeof token !== 'string' || token === '') {
                 // A denial is a setup error. Its reason is on the Claude Console's workload
