@@ -68,11 +68,13 @@ name: Release
 #   and goarch carries a 32-bit ARM version, such as linux_armv6.
 # - The image is ghcr.io/<owner>/<repository> for the root package, and
 #   ghcr.io/<owner>/<repository>/<binary> for another one, in lower case. ko puts the binary at
-#   /ko-app/<binary>, the image's entrypoint; ko reads the repository's .ko.yaml, such as its base
-#   image. ko builds only the platforms the base image has: its default, cgr.dev/chainguard/static,
-#   has linux/amd64 and linux/arm64, so another platform needs a base image with it, and the job
-#   fails rather than push an image without one. OpenBao, which loads plugins from such images,
-#   takes the binary's path from the entrypoint, so binary_name needs no setting there.
+#   /ko-app/<binary>, the image's entrypoint, and reads the repository's .ko.yaml. The image is
+#   built on an empty base, which the job makes for every platform: no shell, CA certificates or
+#   user, only the binary. OpenBao, which loads plugins from such images, only extracts the binary,
+#   and takes its path from the entrypoint, so binary_name needs no setting there. An image run as
+#   a container may need more: its .ko.yaml names a base with defaultBaseImage or
+#   baseImageOverrides, pinned by digest, which Renovate updates. ko builds only the platforms that
+#   base has, so the job fails rather than push an image without one.
 # - The image's reference is attached as <binary>_<version>_image.txt.
 #
 # Tokens:
@@ -119,8 +121,8 @@ env:
   # Builds the image.
   # renovate: datasource=go depName=github.com/google/ko
   KO_VERSION: v0.19.1
-  # Pushes the image by digest, and logs in to the registry for ko's base image and the
-  # attestation.
+  # Pushes the image by digest, serves the empty base to ko, and logs in to the registry for the
+  # image and the attestation.
   # renovate: datasource=go depName=github.com/google/go-containerregistry
   CRANE_VERSION: v0.22.1
   # Writes each binary's SBOM.
@@ -500,6 +502,49 @@ jobs:
           TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
         run: crane auth login ghcr.io --username "$ACTOR" --password-stdin <<< "$TOKEN"
+      # The image's base, unless the repository's .ko.yaml names one: an image of every platform
+      # with no layers, written as an OCI layout. Its digest depends only on the platforms.
+      - name: Make Empty Base
+        id: base
+        env:
+          PLATFORMS: ${{ needs.tag.outputs.image-platforms }}
+          BASE: ${{ runner.temp }}/base
+        run: |
+          for config in .ko.yaml .ko.yml; do
+            if [[ -f "$config" ]] && grep -Eq '^(defaultBaseImage|baseImageOverrides):' "$config"; then
+              echo "::notice::$config names the base image, so the image is built on it."
+              exit 0
+            fi
+          done
+          mkdir -p "$BASE/blobs/sha256"
+          # Writes a blob and prints its descriptor.
+          put() {
+            local digest
+            digest="$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"
+            printf '%s' "$1" > "$BASE/blobs/sha256/$digest"
+            jq -cn --arg type "$2" --arg digest "sha256:$digest" \
+              --argjson size "$(printf '%s' "$1" | wc -c)" '{mediaType: $type, digest: $digest, size: $size}'
+          }
+          manifests='[]'
+          for platform in ${PLATFORMS//,/ }; do
+            IFS=/ read -r os arch variant <<< "$platform"
+            spec="$(jq -cn --arg os "$os" --arg arch "$arch" --arg variant "$variant" \
+              '{architecture: $arch, os: $os} + (if $variant == "" then {} else {variant: $variant} end)')"
+            config="$(put "$(jq -c '. + {config: {}, rootfs: {type: "layers", diff_ids: []}}' <<< "$spec")" \
+              application/vnd.oci.image.config.v1+json)"
+            manifest="$(put "$(jq -cn --argjson config "$config" '{schemaVersion: 2,
+              mediaType: "application/vnd.oci.image.manifest.v1+json", config: $config, layers: []}')" \
+              application/vnd.oci.image.manifest.v1+json)"
+            manifests="$(jq -c --argjson manifest "$manifest" --argjson spec "$spec" \
+              '. + [$manifest + {platform: $spec}]' <<< "$manifests")"
+          done
+          index="$(put "$(jq -cn --argjson manifests "$manifests" '{schemaVersion: 2,
+            mediaType: "application/vnd.oci.image.index.v1+json", manifests: $manifests}')" \
+            application/vnd.oci.image.index.v1+json)"
+          jq -cn --argjson index "$index" '{schemaVersion: 2, manifests: [$index]}' > "$BASE/index.json"
+          printf '{"imageLayoutVersion":"1.0.0"}' > "$BASE/oci-layout"
+          echo "layout=$BASE" >> "$GITHUB_OUTPUT"
+          echo "digest=$(jq -r .digest <<< "$index")" >> "$GITHUB_OUTPUT"
       # ko writes an OCI layout without pushing, since it pushes nothing without a tag. crane then
       # pushes the layout's one index by its digest, so the registry holds the image untagged.
       - name: Build Image
@@ -508,6 +553,8 @@ jobs:
           KO_DOCKER_REPO: ${{ steps.image.outputs.name }}
           PACKAGE: ${{ steps.image.outputs.package }}
           PLATFORMS: ${{ needs.tag.outputs.image-platforms }}
+          BASE: ${{ steps.base.outputs.layout }}
+          BASE_DIGEST: ${{ steps.base.outputs.digest }}
           CGO_ENABLED: '0'
           SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
           KO_DATA_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
@@ -519,6 +566,33 @@ jobs:
             echo "::error::$1"
             exit 1
           }
+          blob() { cat "$LAYOUT/blobs/sha256/${1#sha256:}"; }
+          # Writes a blob of the image and prints its descriptor.
+          put() {
+            local digest
+            digest="$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"
+            printf '%s' "$1" > "$LAYOUT/blobs/sha256/$digest"
+            jq -cn --arg type "$2" --arg digest "sha256:$digest" \
+              --argjson size "$(printf '%s' "$1" | wc -c)" '{mediaType: $type, digest: $digest, size: $size}'
+          }
+          if [[ -n "$BASE" ]]; then
+            # ko pulls its base from a registry, so crane serves the empty base on the loopback
+            # interface for this step.
+            log="$(mktemp)"
+            crane registry serve --address 127.0.0.1:0 > "$log" 2>&1 &
+            registry=$!
+            trap 'kill "$registry" 2> /dev/null || true' EXIT
+            port=""
+            for _ in $(seq 50); do
+              port="$(grep -o 'serving on port [0-9]*' "$log" | grep -o '[0-9]*$' || true)"
+              [[ -n "$port" ]] && break
+              sleep 0.2
+            done
+            [[ -n "$port" ]] || fail "crane's local registry didn't start."
+            KO_DEFAULTBASEIMAGE="$(crane push "$BASE" "127.0.0.1:$port/base@$BASE_DIGEST")" \
+              || fail "crane couldn't serve the empty base image."
+            export KO_DEFAULTBASEIMAGE
+          fi
           commit="$(git rev-parse HEAD)"
           labels="org.opencontainers.image.source=https://github.com/$REPOSITORY"
           labels+=",org.opencontainers.image.revision=$commit,org.opencontainers.image.version=$TAG"
@@ -529,21 +603,41 @@ jobs:
           digest="$(jq -r 'if (.manifests | length) == 1 then .manifests[0].digest else empty end' \
             "$LAYOUT/index.json")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "ko's layout doesn't hold exactly one image."
-          # ko builds only the platforms its base image has, and skips the others without an
-          # error. The image's platforms, from its index (or a Docker manifest list), or from its
-          # config for a single platform;
-          # arm64's v8 is its only version, which bases name or not.
-          blob() { cat "$LAYOUT/blobs/sha256/${1#sha256:}"; }
-          platform='"\(.os)/\(.architecture)\(if .variant and .variant != "v8" then "/\(.variant)" else "" end)"'
           media_type="$(jq -r .manifests[0].mediaType "$LAYOUT/index.json")"
-          if [[ "$media_type" == *image.index* || "$media_type" == *manifest.list* ]]; then
+          index=false
+          [[ "$media_type" == *image.index* || "$media_type" == *manifest.list* ]] && index=true
+          if [[ -n "$BASE" ]]; then
+            # ko names the base in annotations, here a registry gone with this step, under a port
+            # that differs per run. Without them, as an image without a base has, the image is
+            # reproducible.
+            if [[ "$index" == true ]]; then
+              manifests='[]'
+              while IFS= read -r child; do
+                manifest="$(put "$(blob "$(jq -r .digest <<< "$child")" | jq -c 'del(.annotations)')" \
+                  "$(jq -r .mediaType <<< "$child")")"
+                manifests="$(jq -c --argjson manifest "$manifest" --argjson child "$child" \
+                  '. + [$manifest + {platform: $child.platform}]' <<< "$manifests")"
+              done < <(blob "$digest" | jq -c '.manifests[]')
+              top="$(put "$(blob "$digest" | jq -c --argjson manifests "$manifests" \
+                'del(.annotations) | .manifests = $manifests')" "$media_type")"
+            else
+              top="$(put "$(blob "$digest" | jq -c 'del(.annotations)')" "$media_type")"
+            fi
+            jq -cn --argjson top "$top" '{schemaVersion: 2, manifests: [$top]}' > "$LAYOUT/index.json"
+            digest="$(jq -r .digest <<< "$top")"
+          fi
+          # ko builds only the platforms its base image has, and skips the others without an
+          # error: the image's platforms, from its index (or a Docker manifest list), or from its
+          # config for a single platform. arm64's v8 is its only version, which bases name or not.
+          platform='"\(.os)/\(.architecture)\(if .variant and .variant != "v8" then "/\(.variant)" else "" end)"'
+          if [[ "$index" == true ]]; then
             built="$(blob "$digest" | jq -r ".manifests[].platform | $platform")"
           else
             built="$(blob "$(blob "$digest" | jq -r .config.digest)" | jq -r "$platform")"
           fi
           for wanted in ${PLATFORMS//,/ }; do
             grep -qx -- "$wanted" <<< "$built" \
-              || fail "The base image has no $wanted, so ko couldn't build the image for it. Choose a base image with it in the repository's .ko.yaml, or leave it out of go-release-platforms."
+              || fail "The base image has no $wanted, so ko couldn't build the image for it. Name a base image with it in the repository's .ko.yaml, or none for the empty base, or leave it out of go-release-platforms."
           done
           pushed="$(crane push "$LAYOUT" "$KO_DOCKER_REPO@$digest")" \
             || fail "crane couldn't push the image to $KO_DOCKER_REPO."
