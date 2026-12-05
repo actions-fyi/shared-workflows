@@ -14,6 +14,11 @@ interface:
       required: false
       default: ''
       description: The packages of the root module to ship as binaries, as directories such as ./cmd/app, separated by spaces. Empty for every package main outside internal directories.
+    dockerhub-username:
+      type: string
+      required: false
+      default: ''
+      description: The Docker Hub account of the DOCKERHUB_TOKEN secret. Empty to pull anonymously.
     image-package:
       type: string
       required: false
@@ -21,8 +26,6 @@ interface:
       description: The package of the root module the image is built from, as a directory such as ./cmd/server, when the custom property go-release-image is true. Empty for the root package.
   secrets:
     DOCKERHUB_TOKEN:
-      required: false
-    DOCKERHUB_USERNAME:
       required: false
   outputs: {}
 uses:
