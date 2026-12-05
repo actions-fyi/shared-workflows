@@ -59,12 +59,12 @@ runs:
           || fail "The asset name $name must be letters, digits and . _ -, starting with a letter or digit."
         echo "name=$name" >> "$GITHUB_OUTPUT"
     - name: Attest Provenance
-      uses: actions/attest@v4.1.0
+      uses: actions/attest@v4.2.2
       with:
         subject-path: ${{ inputs.path }}
     - name: Attest SBOM
       if: inputs.sbom != ''
-      uses: actions/attest@v4.1.0
+      uses: actions/attest@v4.2.2
       with:
         subject-path: ${{ inputs.path }}
         sbom-path: ${{ inputs.sbom }}
