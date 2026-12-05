@@ -60,6 +60,11 @@ name: Release
 #     and . directories and nested modules of by itself.
 #   - GO_RELEASE_IMAGE, the image-package input: the package the image is built from. Without it,
 #     the root package.
+# - The org's variable DOCKERHUB_USERNAME, the dockerhub-username input, and secret
+#   DOCKERHUB_TOKEN, a read-only access token of that Docker Hub account, which the template passes
+#   in: the image job logs in with them, so ko pulls a base image from Docker Hub within the
+#   account's rate limit rather than the runner address's. Without either, it pulls anonymously.
+#   Nothing here writes to Docker Hub.
 #
 # Names:
 # - A binary is named after its package, as go build names it: the last element of the import
@@ -87,10 +92,7 @@ name: Release
 #   image to the GitHub Container Registry.
 # - The OIDC token signs the attestations with Sigstore, keyless, and exchanges for the Octo STS
 #   token.
-# - The secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN, a read-only Docker Hub access token, where
-#   the caller passes them: the image job logs in with them, so ko pulls a base image from Docker
-#   Hub within the rate limit of an account rather than of the runner's address. Nothing here
-#   writes to Docker Hub.
+# - DOCKERHUB_TOKEN, read-only, logs in to Docker Hub for ko's base image.
 # The jobs run the repository's code at the tag, which only release managers can push: a tag
 # ruleset on v* must restrict who creates them, and forbid updating and deleting them.
 #
@@ -118,10 +120,13 @@ on:
         type: string
         required: false
         default: ''
-    secrets:
-      DOCKERHUB_USERNAME:
-        description: The Docker Hub account of DOCKERHUB_TOKEN. Empty to pull anonymously.
+      dockerhub-username:
+        description: >-
+          The Docker Hub account of the DOCKERHUB_TOKEN secret. Empty to pull anonymously.
+        type: string
         required: false
+        default: ''
+    secrets:
       DOCKERHUB_TOKEN:
         description: >-
           A read-only Docker Hub access token, for ko's base image. Empty to pull anonymously.
@@ -518,7 +523,7 @@ jobs:
       # its pulls count against the account's rate limit, not the runner address's.
       - name: Log in to Docker Hub
         env:
-          USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          USERNAME: ${{ inputs.dockerhub-username }}
           TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           if [[ -z "$USERNAME" || -z "$TOKEN" ]]; then
