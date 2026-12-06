@@ -199,7 +199,7 @@ env:
   # The apidiff the api job's apilevel is built with. golang.org/x/exp has no releases, so this is a
   # pseudo-version of a commit.
   # renovate: datasource=go depName=golang.org/x/exp
-  APIDIFF_VERSION: v0.0.0-20261201173642-769317750722
+  APIDIFF_VERSION: v0.0.0-20261204235906-32bfc6760be1
 
 defaults:
   run:
