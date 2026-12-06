@@ -430,9 +430,18 @@ jobs:
           fi
           # The SBOM of the binary, from the build information go build embeds in it: exactly the
           # modules linked for this platform. Its bin mode reads no git repository, which its app
-          # mode does, and can't in a repository of SHA-256 object IDs.
-          cyclonedx-gomod bin -json -std -noserial -notimestamp -version "$TAG" -output "$OUTPUT/$ARCHIVE.cdx.json" \
-            "$stage/$executable" || fail "cyclonedx-gomod couldn't write the SBOM of $PACKAGE."
+          # mode does, and can't in a repository of SHA-256 object IDs. actions/attest takes a
+          # CycloneDX SBOM only with a serial number, which cyclonedx-gomod would draw at random: a
+          # UUIDv8 from the executable's SHA-256 keeps the SBOM reproducible.
+          hash="$(sha256sum "$stage/$executable" | cut -c1-32)"
+          variant="$(printf '%x' $(( (16#${hash:16:1} & 3) | 8 )))"
+          serial="${hash:0:8}-${hash:8:4}-8${hash:13:3}-$variant${hash:17:3}-${hash:20:12}"
+          cyclonedx-gomod bin -json -std -serial "$serial" -notimestamp -version "$TAG" \
+            -output "$OUTPUT/$ARCHIVE.cdx.json" "$stage/$executable" \
+            || fail "cyclonedx-gomod couldn't write the SBOM of $PACKAGE."
+          jq -e '.bomFormat == "CycloneDX" and (.specVersion | type) == "string"
+            and (.serialNumber | type) == "string"' "$OUTPUT/$ARCHIVE.cdx.json" > /dev/null \
+            || fail "cyclonedx-gomod's SBOM of $PACKAGE lacks a format, a spec version or a serial number."
           echo "archive=$OUTPUT/$ARCHIVE" >> "$GITHUB_OUTPUT"
           echo "sbom=$OUTPUT/$ARCHIVE.cdx.json" >> "$GITHUB_OUTPUT"
           sha256sum "$OUTPUT/$ARCHIVE"
@@ -576,8 +585,16 @@ jobs:
             grep -qx -- "$wanted" <<< "$built" \
               || fail "The base image has no $wanted, so ko couldn't build the image for it. Choose a base image with it in the repository's .ko.yaml, or leave it out of go-release-platforms."
           done
-          pushed="$(crane push "$LAYOUT" "$KO_DOCKER_REPO@$digest")" \
-            || fail "crane couldn't push the image to $KO_DOCKER_REPO."
+          # crane pushes an index's manifests at once. The first manifest to reach a package that
+          # doesn't exist yet creates it, and GHCR denies the others until it has, so a release's
+          # first image fails once. A push by digest is idempotent: the next attempt only adds
+          # what is missing.
+          for attempt in 1 2 3; do
+            pushed="$(crane push "$LAYOUT" "$KO_DOCKER_REPO@$digest")" && break
+            (( attempt < 3 )) || fail "crane couldn't push the image to $KO_DOCKER_REPO."
+            echo "::warning::crane couldn't push the image to $KO_DOCKER_REPO, attempt $attempt of 3; trying again."
+            sleep $(( attempt * 10 ))
+          done
           [[ "$pushed" == "$KO_DOCKER_REPO@$digest" ]] \
             || fail "The registry holds $pushed, not the $digest ko built."
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
