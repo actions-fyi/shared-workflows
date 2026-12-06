@@ -141,7 +141,7 @@ permissions: {}
 env:
   # Only installed where Node.js doesn't ship Corepack; see the Enable Corepack step.
   # renovate: datasource=npm depName=corepack
-  COREPACK_VERSION: 0.36.0
+  COREPACK_VERSION: 0.37.0
   # The pnpm of a package that pins none in packageManager or devEngines.packageManager.
   # renovate: datasource=npm depName=pnpm
   PNPM_VERSION: 12.26.0
