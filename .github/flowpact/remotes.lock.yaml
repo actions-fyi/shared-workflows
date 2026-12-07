@@ -322,8 +322,8 @@ remotes:
       headerPattern: {}
       headerPatternCorrespondence: {}
       wip: {}
-  anthropics/claude-code-action@v1.0.295:
-    sha: 55f40d5a5f8e26ab89392273c9ba4aa91db07a19
+  anthropics/claude-code-action@v1.0.296:
+    sha: d305b0f28abc435c6c13fb5a49abec683fbfc74f
     kind: action
     using: composite
     inputs:
