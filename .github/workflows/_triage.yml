@@ -165,7 +165,9 @@ jobs:
     needs: guard
     # Only a text Prompt Guard judged clean. A flag or an error leaves the issue as it is.
     if: needs.guard.outputs.verdict == 'clean'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
     concurrency:
       group: auto-label-${{ github.event.issue.number }}
@@ -426,7 +428,9 @@ jobs:
     name: Apply Labels and Type
     needs: classify
     if: needs.classify.outputs.result != ''
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     concurrency:
       group: auto-label-apply-${{ github.event.issue.number }}

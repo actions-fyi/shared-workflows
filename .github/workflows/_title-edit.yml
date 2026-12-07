@@ -33,7 +33,9 @@ jobs:
       github.event_name == 'pull_request'
       && github.event.action == 'edited'
       && github.event.changes.title != null
-    runs-on: ubuntu-26.04 # Runs only its own shell steps; nothing from the pull request runs here
+    # Runs only its own shell steps; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     # Edits in quick succession relay once, for the last of them; the re-run reads the title then.
     concurrency:

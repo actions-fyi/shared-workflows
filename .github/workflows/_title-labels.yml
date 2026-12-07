@@ -87,7 +87,9 @@ env:
 jobs:
   labels:
     name: Sync Labels
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     # One at a time per pull request, from either caller; each reads the latest title.
     concurrency:

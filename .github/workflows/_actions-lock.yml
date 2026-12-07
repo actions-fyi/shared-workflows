@@ -97,7 +97,9 @@ defaults:
 jobs:
   changes:
     name: Changed Workflows
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     permissions:
       contents: read # Compare the changes against the base
     outputs:
@@ -153,7 +155,9 @@ jobs:
     name: Actions Lockfile
     needs: changes
     if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     # Per caller: in a repository with two callers, its own and a ruleset's, neither cancels the other.
     concurrency:
       group: actions-lock-check-${{ github.workflow_ref }}-${{ github.ref }}
@@ -261,7 +265,9 @@ jobs:
       && github.event.pull_request.head.repo.full_name == github.repository
       && github.repository_owner == 'actions-fyi'
       && github.event.pull_request.user.login != 'dependabot[bot]'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     permissions:
       contents: read # Read the workflows
     env:
@@ -375,7 +381,9 @@ jobs:
       !cancelled()
       && needs.fix.result == 'success'
       && needs.fix.outputs.changed == 'true'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     # One group for every job that commits to a pull request's branch, in any workflow, so only one
     # of them runs at a time per pull request. queue: max lets the others wait their turn instead
     # of replacing each other; it can't be combined with cancel-in-progress. If another one

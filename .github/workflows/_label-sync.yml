@@ -17,7 +17,9 @@ permissions: {}
 jobs:
   labels:
     name: Labels
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     concurrency:
       group: label-sync-${{ github.ref }}
     permissions:

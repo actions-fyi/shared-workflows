@@ -106,7 +106,9 @@ defaults:
 jobs:
   check:
     name: Data Flow
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     # Per caller: in a repository with two callers, its own and a ruleset's, neither cancels the
     # other.
     concurrency:
@@ -198,7 +200,9 @@ jobs:
           && github.event.pull_request.head.repo.full_name == github.repository
         )
       )
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       security-events: write # Upload the SARIF report to code scanning
@@ -239,7 +243,9 @@ jobs:
       && github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
       && github.repository_owner == 'actions-fyi'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     # One group for every job that commits to a pull request's branch, in any workflow, so only one
     # of them runs at a time per pull request. queue: max lets the others wait their turn instead
     # of replacing each other; it can't be combined with cancel-in-progress.
@@ -367,7 +373,9 @@ jobs:
     name: Commit Contracts and Remotes Lockfile
     needs: update
     if: ${{ !cancelled() && needs.update.outputs.changed == 'true' }}
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     # One group for every job that commits to a pull request's branch, in any workflow, so only one
     # of them runs at a time per pull request. queue: max lets the others wait their turn instead
     # of replacing each other; it can't be combined with cancel-in-progress.
@@ -511,7 +519,9 @@ jobs:
       && contains(fromJSON('["success","failure"]'), needs.check.result)
       && github.event_name == 'push'
       && github.repository_owner == 'actions-fyi'
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     # One group for every job that opens, comments on or closes an issue or a pull request, in any
     # workflow, so they never act on the same issue at once, and never open two. queue: max lets
     # the others wait their turn instead of replacing each other.

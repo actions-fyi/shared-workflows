@@ -87,7 +87,9 @@ defaults:
 jobs:
   config:
     name: Find Config
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 5
     permissions:
       contents: read # Read the Wrangler config, package.json and the lockfile
@@ -211,7 +213,9 @@ jobs:
     name: Dry Run
     needs: config
     if: needs.config.outputs.found == 'true'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs and 8 GB there, for the install and the build.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 15
     # github.ref is refs/pull/<number>/merge for a pull request, a unique
     # refs/heads/gh-readonly-queue/<base>/pr-<number>-<sha> for each merge group entry, and the

@@ -153,7 +153,9 @@ defaults:
 jobs:
   tag:
     name: Tag
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
     permissions:
       contents: read # Check the repository out, and compare the tag with the default branch
@@ -361,7 +363,10 @@ jobs:
     name: ${{ matrix.name }}
     needs: tag
     if: needs.tag.outputs.binaries != '[]'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs there, on arm64, which is cheaper and builds the same binary, since every
+    # platform is cross-compiled without cgo.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-arm64-2x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 30
     permissions:
       contents: read # Check the repository out
@@ -463,7 +468,10 @@ jobs:
     name: Image
     needs: tag
     if: needs.tag.outputs.image == 'true'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 4 vCPUs there, on arm64, which is cheaper and builds the same image, since ko cross-
+    # compiles every platform without cgo.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-arm64-4x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 30
     permissions:
       contents: read # Check the repository out
@@ -632,7 +640,9 @@ jobs:
     needs: [tag, binaries, image]
     # After the attaching jobs, whether they passed, failed or were skipped: merging moves only text.
     if: always() && needs.tag.result == 'success'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 5
     permissions:
       contents: read # Let the egress firewall read the repository's policy

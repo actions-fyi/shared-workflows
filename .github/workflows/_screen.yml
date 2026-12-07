@@ -57,7 +57,9 @@ defaults:
 jobs:
   screen:
     name: Screen Text
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     permissions:
       contents: read # Check out the default branch, which claude-code-action needs on pull requests
     env:

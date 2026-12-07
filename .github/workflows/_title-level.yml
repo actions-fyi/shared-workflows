@@ -77,7 +77,9 @@ jobs:
       github.event.workflow_run.event == 'pull_request'
       && github.event.workflow_run.conclusion == 'failure'
       && github.event.workflow_run.run_attempt == 1
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     permissions:
       actions: read # Download the verdicts of the triggering run
@@ -188,7 +190,9 @@ jobs:
     name: Collect Pull Request
     needs: resolve
     if: needs.resolve.outputs.mode == 'type'
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     permissions:
       actions: read # Download the API changes of the triggering run
@@ -265,7 +269,9 @@ jobs:
     name: Pick Minor Type
     needs: [resolve, guard]
     if: needs.resolve.outputs.mode == 'type' && needs.guard.outputs.verdict == 'clean'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
     # Advisory: a title that stays a patch keeps failing the API Level check.
     continue-on-error: true
@@ -365,7 +371,9 @@ jobs:
     if: >-
       ${{ !cancelled() && (needs.resolve.outputs.mode == 'bang'
       || (needs.resolve.outputs.mode == 'type' && needs.pick.outputs.type != '')) }}
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     # Shared with _pr-metadata.yml's title fix, so the two never write at once.
     concurrency:
@@ -423,7 +431,9 @@ jobs:
     needs: [resolve, apply]
     if: >-
       ${{ !cancelled() && (needs.resolve.outputs.mode == 'rerun' || needs.apply.result == 'success') }}
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     permissions:
       actions: write # Re-run the API Level jobs
