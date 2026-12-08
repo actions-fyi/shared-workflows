@@ -21,7 +21,7 @@ interface:
   outputs: {}
 calls:
   - job: guard
-    uses: actions-fyi/prompt-guard-action/.github/workflows/_shared.yml@v0.7.0
+    uses: actions-fyi/prompt-guard-action/.github/workflows/_shared.yml@v0.7.1
     with:
       artifact: title-level-pull-request
       files: |

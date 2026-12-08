@@ -16,8 +16,8 @@ remotes:
         default: 'false'
       dry-run:
         default: 'false'
-  actions-fyi/prompt-guard-action/.github/workflows/_shared.yml@v0.7.0:
-    sha: 67fea5cb3c44c71650402a430a968e8c185432e1
+  actions-fyi/prompt-guard-action/.github/workflows/_shared.yml@v0.7.1:
+    sha: f4e4e4bf66b194707dbc618946bf6f3e2bbbbfa4
     kind: workflow
     inputs:
       payload-fields:
