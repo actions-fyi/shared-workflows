@@ -80,7 +80,8 @@ jobs:
     name: Languages
     # Not in a private or internal repository; see the top.
     if: ${{ !github.event.repository.private }}
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     permissions:
       contents: read # Read the repository's languages
     outputs:
@@ -135,7 +136,7 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     needs: languages
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || matrix.runner }}
     # A hung build otherwise holds its runner for six hours, the default.
     timeout-minutes: 60
     permissions:
@@ -183,7 +184,7 @@ jobs:
     name: Upload (${{ matrix.language }})
     needs: [languages, analyze]
     if: ${{ !cancelled() && needs.languages.result == 'success' }}
-    runs-on: ubuntu-24.04-firewall
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       security-events: write # Upload the results to code scanning
