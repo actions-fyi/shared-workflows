@@ -1,0 +1,254 @@
+name: Upload Vulnerabilities
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags. It is called by a workflow_run listener in consumer
+# repositories, by full path and tag, so inside it github.event is the workflow_run payload, and
+# the token is the base repository's.
+#
+# The caller's trigger: workflow_run on the test workflows, completed. So github.event.workflow_run
+# is a test run: one that called _go.yml, whose vulncheck job hands on govulncheck's results as
+# SARIF. This uploads them to code scanning, where the vulnerabilities show as alerts, on the pull
+# request and in the repository's Security tab. It is a run of its own, rather than a job of
+# _go.yml, so that no job that runs the repository's code holds security-events: write, and so that
+# _go.yml's callers don't have to grant it.
+#
+# The results are uploaded whether the test run passed or failed: a run that failed because the
+# code calls vulnerable code is the one whose results matter most. Not uploaded:
+# - Private and internal repositories: code scanning needs GitHub Code Security there, and the
+#   vulncheck job hands on no results.
+# - Fork pull requests, and merge groups, like the coverage of _coverage.yml.
+# - Cancelled or skipped test runs.
+# A pull request's results go to refs/pull/<number>/head, against its head commit, so code
+# scanning compares them with the default branch's in a check on the pull request. A push to the
+# default branch's go to that branch.
+#
+# The artifact's contract, which _go.yml's vulncheck job follows:
+# - Its name is vulncheck.go, or vulncheck.go.<directory> for a job outside the root, in letters,
+#   digits, _ and -.
+# - It holds one SARIF file per module, named <module>.sarif, in the same letters, with one run of
+#   govulncheck.
+# Other artifacts of the run are ignored, and so are other files in the artifact.
+#
+# Under workflow_run this run holds a token that can write, whatever started the test run, which
+# makes the run's artifacts untrusted input to a privileged run: the pull request's code wrote them.
+# - Nothing from the pull request is checked out or run. Every step runs from this file.
+# - An artifact's name, and the names of its files, must match the contract before they are used.
+# - The commit and the ref come from the event and the API, never from the artifact, so a pull
+#   request can only upload results for itself.
+# - Each file must be a regular file up to MAX_SARIF_BYTES, and JSON with exactly one run. Its
+#   tool name and its category are overwritten with govulncheck and one made from the artifact's
+#   and the file's names, so a file can't pass for another tool's results, such as CodeQL's, or
+#   replace another category's.
+# So a pull request can upload false govulncheck results for itself, as it can by changing its
+# dependencies, and no more. The vulncheck job's own result, not these alerts, is what gates a
+# merge.
+#
+# Where the egress firewall enforces, nothing beyond the defaults is needed: the upload only
+# reaches api.github.com.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   actions: read          # find: list the run's artifacts; upload: download them
+#   contents: read         # upload: let the egress firewall read its policy
+#   pull-requests: read    # find: find the pull request of the run
+#   security-events: write # upload: upload the results to code scanning
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  # A SARIF file larger than this isn't uploaded. Code scanning takes up to 10 MB gzipped.
+  MAX_SARIF_BYTES: 52428800
+  # No more artifacts than this are taken from one run, and no more files from one artifact.
+  MAX_ARTIFACTS: 20
+  MAX_FILES: 20
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Decides what this run uploads: which artifacts, and to which ref.
+  find:
+    name: Find Vulnerability Results
+    if: >-
+      !github.event.repository.private
+      && (
+        github.event.workflow_run.conclusion == 'success'
+        || github.event.workflow_run.conclusion == 'failure'
+      )
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && (
+        github.event.workflow_run.event == 'pull_request'
+        || (
+          github.event.workflow_run.event == 'push'
+          && github.event.workflow_run.head_branch == github.event.repository.default_branch
+        )
+      )
+    # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # List the run's artifacts
+      pull-requests: read # Find the pull request
+    outputs:
+      # A JSON list of {artifact, label}; empty when there is nothing to upload.
+      artifacts: ${{ steps.find.outputs.artifacts }}
+      # The ref the results are uploaded to.
+      ref: ${{ steps.find.outputs.ref }}
+    steps:
+      # The pull request is found by its head, as in _coverage.yml: a head SHA alone can match
+      # several pull requests, so the head repository and branch must match too, and anything but
+      # exactly one match uploads nothing rather than upload to the wrong pull request.
+      #
+      # An artifact whose name doesn't match the contract is left out, and only counted: its name
+      # is the pull request's text.
+      - name: Find Vulnerability Results
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          echo "artifacts=[]" >> "$GITHUB_OUTPUT"
+          found="$(gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            | jq -s -c --argjson max "$MAX_ARTIFACTS" '
+              [.[].artifacts[] | select(.expired | not) | .name | select(startswith("vulncheck."))]
+              | unique as $names
+              | [
+                  $names[]
+                  | . as $name
+                  | (capture("^vulncheck\\.go(\\.(?<directory>[A-Za-z0-9_-]+))?$") // null) as $match
+                  | select($match != null)
+                  | {artifact: $name, label: ($match.directory // "root")}
+                ] as $artifacts
+              | {artifacts: $artifacts[:$max], ignored: (($names | length) - ($artifacts[:$max] | length))}')"
+          ignored="$(jq -r '.ignored' <<< "$found")"
+          artifacts="$(jq -c '.artifacts' <<< "$found")"
+          if (( ignored > 0 )); then
+            echo "::warning::$ignored vulncheck artifacts of the run are left out: their names don't follow the contract of _vulncheck-upload.yml, or there are more than $MAX_ARTIFACTS."
+          fi
+          if [[ "$artifacts" == "[]" ]]; then
+            echo "::notice::The run handed on no govulncheck results, so nothing is uploaded."
+            exit 0
+          fi
+
+          if [[ "$RUN_EVENT" == pull_request ]]; then
+            numbers="$(gh api --paginate "repos/$REPOSITORY/pulls?state=open&per_page=100" \
+              | jq -s -c --arg sha "$HEAD_SHA" --arg repository "$HEAD_REPOSITORY" --arg ref "$HEAD_BRANCH" \
+                '[.[][] | select(.head.sha == $sha and .head.repo.full_name == $repository and .head.ref == $ref) | .number]')"
+            count="$(jq 'length' <<< "$numbers")"
+            if (( count != 1 )); then
+              echo "::notice::$count open pull requests match the head of the run, so nothing is uploaded."
+              exit 0
+            fi
+            echo "ref=refs/pull/$(jq '.[0]' <<< "$numbers")/head" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=refs/heads/$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+          fi
+          echo "artifacts=$artifacts" >> "$GITHUB_OUTPUT"
+
+  # Runs nothing from the repository; see the top. The artifact's name passed the contract in the
+  # find job, and each file is checked and its tool and category overwritten before it is sent.
+  # Code scanning processes the results after the upload, so the job waits for the outcome, and
+  # fails when code scanning rejects them.
+  upload:
+    name: Upload to Code Scanning
+    needs: find
+    if: needs.find.outputs.artifacts != '[]' && needs.find.outputs.ref != ''
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        results: ${{ fromJSON(needs.find.outputs.artifacts) }}
+    permissions:
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      actions: read # Download the results of the test run
+      security-events: write # Upload the results to code scanning
+    steps:
+      - name: Download Vulnerability Results
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ matrix.results.artifact }}
+          path: ${{ runner.temp }}/vulncheck
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Upload Vulnerability Results
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.event.workflow_run.head_sha }}
+          REF: ${{ needs.find.outputs.ref }}
+          LABEL: ${{ matrix.results.label }}
+        run: |
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/vulncheck/*.sarif)
+          if (( ${#files[@]} == 0 )); then
+            echo "::notice::The artifact holds no SARIF file, so nothing is uploaded."
+            exit 0
+          fi
+          if (( ${#files[@]} > MAX_FILES )); then
+            echo "::error::The artifact holds more than $MAX_FILES SARIF files."
+            exit 1
+          fi
+          failed=0
+          for file in "${files[@]}"; do
+            name="${file##*/}"
+            name="${name%.sarif}"
+            if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              echo "::warning::A file of the artifact is left out: its name doesn't follow the contract."
+              continue
+            fi
+            if [[ -L "$file" || ! -f "$file" ]]; then
+              echo "::error::$name.sarif isn't a regular file."
+              failed=1
+              continue
+            fi
+            if (( $(stat --format %s "$file") > MAX_SARIF_BYTES )); then
+              echo "::error::$name.sarif is larger than $MAX_SARIF_BYTES bytes."
+              failed=1
+              continue
+            fi
+            category="govulncheck/$LABEL/$name"
+            if ! jq -c --arg category "$category" '
+                if (.runs | type) == "array" and (.runs | length) == 1 then
+                  .runs[0].tool.driver.name = "govulncheck"
+                  | .runs[0].automationDetails = {id: ($category + "/")}
+                else
+                  error("not one run")
+                end' "$file" > "$RUNNER_TEMP/results.sarif" 2> /dev/null; then
+              echo "::error::$name.sarif isn't SARIF with one run."
+              failed=1
+              continue
+            fi
+            gzip --stdout "$RUNNER_TEMP/results.sarif" | base64 --wrap 0 > "$RUNNER_TEMP/results.b64"
+            jq -n --rawfile sarif "$RUNNER_TEMP/results.b64" --arg commit "$COMMIT" --arg ref "$REF" \
+              '{commit_sha: $commit, ref: $ref, sarif: $sarif}' > "$RUNNER_TEMP/payload.json"
+            if ! id="$(gh api --method POST "repos/$REPOSITORY/code-scanning/sarifs" \
+                --input "$RUNNER_TEMP/payload.json" --jq '.id // empty')" || [[ -z "$id" ]]; then
+              echo "::error::Code scanning didn't take the results of $category."
+              failed=1
+              continue
+            fi
+            status=""
+            for _ in {1..30}; do
+              status="$(gh api "repos/$REPOSITORY/code-scanning/sarifs/$id" --jq '.processing_status // ""')"
+              [[ "$status" == pending || -z "$status" ]] || break
+              sleep 5
+            done
+            case "$status" in
+              complete) echo "::notice::Code scanning processed the results of $category." ;;
+              failed)
+                echo "::error::Code scanning couldn't process the results of $category. Its errors are at repos/$REPOSITORY/code-scanning/sarifs/$id of the API."
+                failed=1
+                ;;
+              *) echo "::warning::Code scanning took the results of $category but hadn't processed them after 150 seconds." ;;
+            esac
+          done
+          exit "$failed"
