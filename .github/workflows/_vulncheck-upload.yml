@@ -1,0 +1,268 @@
+name: Upload Vulnerabilities
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags. It is called by a workflow_run listener in consumer
+# repositories, by full path and tag, so inside it github.event is the workflow_run payload, and
+# the token is the base repository's.
+#
+# The caller's trigger: workflow_run on the test workflows, completed. So github.event.workflow_run
+# is a test run: one that called _go.yml, whose vulncheck job hands on govulncheck's results as
+# SARIF. This uploads them to code scanning, where the vulnerabilities show as alerts, on the pull
+# request and in the repository's Security tab. It is a run of its own, rather than a job of
+# _go.yml, so that no job that runs the repository's code holds security-events: write, and so that
+# _go.yml's callers don't have to grant it.
+#
+# The results are uploaded whether the test run passed or failed: a run that failed because the
+# code calls vulnerable code is the one whose results matter most. Not uploaded:
+# - Private and internal repositories: code scanning needs GitHub Code Security there, and the
+#   vulncheck job hands on no results.
+# - Fork pull requests, and merge groups, like the coverage of _coverage.yml.
+# - Cancelled or skipped test runs.
+# A pull request's results go to refs/pull/<number>/head, against its head commit, so code
+# scanning compares them with the default branch's in a check on the pull request. A push to the
+# default branch's go to that branch.
+#
+# The artifact's contract, which _go.yml's vulncheck job follows:
+# - Its name is vulncheck.go, or vulncheck.go.<directory> for a job outside the root, in letters,
+#   digits, _ and -.
+# - It holds one SARIF file per module, named <module>.sarif, in the same letters, with one run of
+#   govulncheck.
+# Other artifacts of the run are ignored, and so are other files in the artifact.
+#
+# Under workflow_run this run holds a token that can write, whatever started the test run, which
+# makes the run's artifacts untrusted input to a privileged run: the pull request's code wrote them.
+# - Nothing from the pull request is checked out or run. Every step runs from this file.
+# - An artifact's name, and the names of its files, must match the contract before they are used.
+# - The commit and the ref come from the event and the API, never from the artifact, so a pull
+#   request can only upload results for itself.
+# - Each file must be a regular file up to MAX_SARIF_BYTES, and JSON with exactly one run. Its
+#   tool name and its category are overwritten with govulncheck and one made from the artifact's
+#   and the file's names, so a file can't pass for another tool's results, such as CodeQL's, or
+#   replace another category's.
+# So a pull request can upload false govulncheck results for itself, as it can by changing its
+# dependencies, and no more. The vulncheck job's own result, not these alerts, is what gates a
+# merge.
+#
+# Where the egress firewall enforces, nothing beyond the defaults is needed: the upload only
+# reaches api.github.com.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   actions: read          # find: list the run's artifacts; upload: download them
+#   contents: read         # upload: let the egress firewall read its policy
+#   pull-requests: read    # find: find the pull request of the run
+#   security-events: write # upload: upload the results to code scanning
+on:
+  workflow_call:
+
+permissions: {}
+
+env:
+  # A SARIF file larger than this isn't uploaded. Code scanning takes up to 10 MB gzipped.
+  MAX_SARIF_BYTES: 52428800
+  # No more artifacts than this are taken from one run, and no more files from one artifact.
+  MAX_ARTIFACTS: 20
+  MAX_FILES: 20
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Decides what this run uploads: which artifacts, and to which ref.
+  find:
+    name: Find Vulnerability Results
+    if: >-
+      !github.event.repository.private
+      && (
+        github.event.workflow_run.conclusion == 'success'
+        || github.event.workflow_run.conclusion == 'failure'
+      )
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && (
+        github.event.workflow_run.event == 'pull_request'
+        || (
+          github.event.workflow_run.event == 'push'
+          && github.event.workflow_run.head_branch == github.event.repository.default_branch
+        )
+      )
+    # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # List the run's artifacts
+      pull-requests: read # Find the pull request
+    outputs:
+      # A JSON list of {artifact, label}; empty when there is nothing to upload.
+      artifacts: ${{ steps.find.outputs.artifacts }}
+      # The ref the results are uploaded to.
+      ref: ${{ steps.find.outputs.ref }}
+    steps:
+      # The pull request is found by its head, as in _coverage.yml: a head SHA alone can match
+      # several pull requests, so the head repository and branch must match too, and anything but
+      # exactly one match uploads nothing rather than upload to the wrong pull request.
+      #
+      # An artifact whose name doesn't match the contract is left out, and only counted: its name
+      # is the pull request's text.
+      - name: Find Vulnerability Results
+        id: find
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+            const max = Number(process.env.MAX_ARTIFACTS);
+            core.setOutput('artifacts', '[]');
+
+            const listed = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              owner, repo, run_id: run.id, per_page: 100,
+            });
+            const names = [...new Set(listed
+              .filter((artifact) => !artifact.expired && artifact.name.startsWith('vulncheck.'))
+              .map((artifact) => artifact.name))].sort();
+            const artifacts = names.flatMap((name) => {
+              const match = /^vulncheck\.go(\.(?<directory>[A-Za-z0-9_-]+))?$/.exec(name);
+              return match ? [{ artifact: name, label: match.groups.directory ?? 'root' }] : [];
+            }).slice(0, max);
+            const ignored = names.length - artifacts.length;
+            if (ignored > 0) {
+              core.warning(`${ignored} vulncheck artifacts of the run are left out: their names don't follow the contract of _vulncheck-upload.yml, or there are more than ${max}.`);
+            }
+            if (artifacts.length === 0) {
+              core.notice('The run handed on no govulncheck results, so nothing is uploaded.');
+              return;
+            }
+
+            if (run.event === 'pull_request') {
+              const pulls = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: 'open', per_page: 100,
+              });
+              const numbers = pulls
+                .filter((pull) => pull.head.sha === run.head_sha
+                  && pull.head.repo?.full_name === run.head_repository.full_name
+                  && pull.head.ref === run.head_branch)
+                .map((pull) => pull.number);
+              if (numbers.length !== 1) {
+                core.notice(`${numbers.length} open pull requests match the head of the run, so nothing is uploaded.`);
+                return;
+              }
+              core.setOutput('ref', `refs/pull/${numbers[0]}/head`);
+            } else {
+              core.setOutput('ref', `refs/heads/${context.payload.repository.default_branch}`);
+            }
+            core.setOutput('artifacts', JSON.stringify(artifacts));
+
+  # Runs nothing from the repository; see the top. The artifact's name passed the contract in the
+  # find job, and each file is checked and its tool and category overwritten before it is sent.
+  # Code scanning processes the results after the upload, so the job waits for the outcome, and
+  # fails when code scanning rejects them.
+  upload:
+    name: Upload to Code Scanning
+    needs: find
+    if: needs.find.outputs.artifacts != '[]' && needs.find.outputs.ref != ''
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        results: ${{ fromJSON(needs.find.outputs.artifacts) }}
+    permissions:
+      contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
+      actions: read # Download the results of the test run
+      security-events: write # Upload the results to code scanning
+    steps:
+      - name: Download Vulnerability Results
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ matrix.results.artifact }}
+          path: ${{ runner.temp }}/vulncheck
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Upload Vulnerability Results
+        uses: actions/github-script@v9.0.0
+        env:
+          REF: ${{ needs.find.outputs.ref }}
+          LABEL: ${{ matrix.results.label }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const zlib = require('zlib');
+            const { owner, repo } = context.repo;
+            const commit_sha = context.payload.workflow_run.head_sha;
+            const { REF: ref, LABEL: label } = process.env;
+            const maxBytes = Number(process.env.MAX_SARIF_BYTES);
+            const maxFiles = Number(process.env.MAX_FILES);
+            const dir = path.join(process.env.RUNNER_TEMP, 'vulncheck');
+
+            const files = fs.readdirSync(dir).filter((file) => file.endsWith('.sarif')).sort();
+            if (files.length === 0) {
+              core.notice('The artifact holds no SARIF file, so nothing is uploaded.');
+              return;
+            }
+            if (files.length > maxFiles) {
+              core.setFailed(`The artifact holds more than ${maxFiles} SARIF files.`);
+              return;
+            }
+            let failed = false;
+            for (const file of files) {
+              const name = file.slice(0, -'.sarif'.length);
+              if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+                core.warning('A file of the artifact is left out: its name doesn\'t follow the contract.');
+                continue;
+              }
+              const stat = fs.lstatSync(path.join(dir, file));
+              if (!stat.isFile()) {
+                core.error(`${file} isn't a regular file.`);
+                failed = true;
+                continue;
+              }
+              if (stat.size > maxBytes) {
+                core.error(`${file} is larger than ${maxBytes} bytes.`);
+                failed = true;
+                continue;
+              }
+              const category = `govulncheck/${label}/${name}`;
+              let sarif;
+              try {
+                sarif = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
+              } catch {
+                sarif = null;
+              }
+              if (!Array.isArray(sarif?.runs) || sarif.runs.length !== 1) {
+                core.error(`${file} isn't SARIF with one run.`);
+                failed = true;
+                continue;
+              }
+              const [run] = sarif.runs;
+              run.tool = { ...run.tool, driver: { ...run.tool?.driver, name: 'govulncheck' } };
+              run.automationDetails = { id: `${category}/` };
+
+              let id;
+              try {
+                ({ data: { id } } = await github.rest.codeScanning.uploadSarif({
+                  owner, repo, commit_sha, ref,
+                  sarif: zlib.gzipSync(JSON.stringify(sarif)).toString('base64'),
+                }));
+              } catch (error) {
+                core.error(`Code scanning didn't take the results of ${category}: ${error.message}`);
+                failed = true;
+                continue;
+              }
+              let status = '';
+              for (let attempt = 0; attempt < 30; attempt += 1) {
+                ({ data: { processing_status: status = '' } } = await github.rest.codeScanning.getSarif({
+                  owner, repo, sarif_id: id,
+                }));
+                if (status && status !== 'pending') break;
+                await new Promise((resolve) => setTimeout(resolve, 5000));
+              }
+              if (status === 'complete') {
+                core.notice(`Code scanning processed the results of ${category}.`);
+              } else if (status === 'failed') {
+                core.error(`Code scanning couldn't process the results of ${category}. Its errors are at repos/${owner}/${repo}/code-scanning/sarifs/${id} of the API.`);
+                failed = true;
+              } else {
+                core.warning(`Code scanning took the results of ${category} but hadn't processed them after 150 seconds.`);
+              }
+            }
+            if (failed) core.setFailed('Some vulnerability results weren\'t uploaded.');

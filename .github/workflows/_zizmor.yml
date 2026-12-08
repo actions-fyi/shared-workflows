@@ -74,11 +74,12 @@ jobs:
       # zizmor before 1.32 doesn't read the lockfile, so hash-pin would flag every action by tag.
       #
       # dangerous-triggers flags every workflow_run, issue_comment and pull_request_target
-      # trigger. The org's callers of _explain.yml, _coverage.yml, _pr-metadata.yml and _claude.yml
-      # need the first two: they run after a pull request's checks, or on a comment, with the base
-      # branch's workflow and token. pr-metadata.yml also follows the title edit relay, for
-      # _metadata-rerun.yml, which checks nothing out. Their files are exempt by name. coverage.yml comes from a workflow template of actions-fyi/.github;
-      # the others are synced from it. Every other workflow is still audited.
+      # trigger. The org's callers of _explain.yml, _coverage.yml, _vulncheck-upload.yml,
+      # _pr-metadata.yml and _claude.yml need the first two: they run after a pull request's
+      # checks, or on a comment, with the base branch's workflow and token. pr-metadata.yml also
+      # follows the title edit relay, for _metadata-rerun.yml, which checks nothing out. Their files
+      # are exempt by name. coverage.yml and vulncheck.yml come from a workflow template of
+      # actions-fyi/.github; the others are synced from it. Every other workflow is still audited.
       # The match is by file name only, so a repository's own workflow under one of these names is
       # exempt too, with any trigger in it. That gap is accepted.
       - name: Write zizmor Config
@@ -97,6 +98,7 @@ jobs:
                 - claude.yml
                 - coverage.yml
                 - pr-metadata.yml
+                - vulncheck.yml
           EOF
           echo "path=$config" >> "$GITHUB_OUTPUT"
       # advanced-security uploads the SARIF results to code scanning, which a private or internal

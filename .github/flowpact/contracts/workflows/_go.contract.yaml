@@ -12,8 +12,8 @@ interface:
     checks:
       type: string
       required: false
-      default: verify tidy format vet build test
-      description: 'The plain Go checks to run on each module, in this order, separated by spaces or commas: any of verify, tidy, format, vet, build and test.'
+      default: verify tidy format vet build test vulncheck
+      description: 'The plain Go checks to run on each module, in this order, separated by spaces or commas: any of verify, tidy, format, vet, build, test and vulncheck.'
     coverage-file:
       type: string
       required: false
