@@ -105,53 +105,51 @@ jobs:
       # is the pull request's text.
       - name: Find Vulnerability Results
         id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_EVENT: ${{ github.event.workflow_run.event }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          echo "artifacts=[]" >> "$GITHUB_OUTPUT"
-          found="$(gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
-            | jq -s -c --argjson max "$MAX_ARTIFACTS" '
-              [.[].artifacts[] | select(.expired | not) | .name | select(startswith("vulncheck."))]
-              | unique as $names
-              | [
-                  $names[]
-                  | . as $name
-                  | (capture("^vulncheck\\.go(\\.(?<directory>[A-Za-z0-9_-]+))?$") // null) as $match
-                  | select($match != null)
-                  | {artifact: $name, label: ($match.directory // "root")}
-                ] as $artifacts
-              | {artifacts: $artifacts[:$max], ignored: (($names | length) - ($artifacts[:$max] | length))}')"
-          ignored="$(jq -r '.ignored' <<< "$found")"
-          artifacts="$(jq -c '.artifacts' <<< "$found")"
-          if (( ignored > 0 )); then
-            echo "::warning::$ignored vulncheck artifacts of the run are left out: their names don't follow the contract of _vulncheck-upload.yml, or there are more than $MAX_ARTIFACTS."
-          fi
-          if [[ "$artifacts" == "[]" ]]; then
-            echo "::notice::The run handed on no govulncheck results, so nothing is uploaded."
-            exit 0
-          fi
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+            const max = Number(process.env.MAX_ARTIFACTS);
+            core.setOutput('artifacts', '[]');
 
-          if [[ "$RUN_EVENT" == pull_request ]]; then
-            numbers="$(gh api --paginate "repos/$REPOSITORY/pulls?state=open&per_page=100" \
-              | jq -s -c --arg sha "$HEAD_SHA" --arg repository "$HEAD_REPOSITORY" --arg ref "$HEAD_BRANCH" \
-                '[.[][] | select(.head.sha == $sha and .head.repo.full_name == $repository and .head.ref == $ref) | .number]')"
-            count="$(jq 'length' <<< "$numbers")"
-            if (( count != 1 )); then
-              echo "::notice::$count open pull requests match the head of the run, so nothing is uploaded."
-              exit 0
-            fi
-            echo "ref=refs/pull/$(jq '.[0]' <<< "$numbers")/head" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=refs/heads/$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
-          fi
-          echo "artifacts=$artifacts" >> "$GITHUB_OUTPUT"
+            const listed = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              owner, repo, run_id: run.id, per_page: 100,
+            });
+            const names = [...new Set(listed
+              .filter((artifact) => !artifact.expired && artifact.name.startsWith('vulncheck.'))
+              .map((artifact) => artifact.name))].sort();
+            const artifacts = names.flatMap((name) => {
+              const match = /^vulncheck\.go(\.(?<directory>[A-Za-z0-9_-]+))?$/.exec(name);
+              return match ? [{ artifact: name, label: match.groups.directory ?? 'root' }] : [];
+            }).slice(0, max);
+            const ignored = names.length - artifacts.length;
+            if (ignored > 0) {
+              core.warning(`${ignored} vulncheck artifacts of the run are left out: their names don't follow the contract of _vulncheck-upload.yml, or there are more than ${max}.`);
+            }
+            if (artifacts.length === 0) {
+              core.notice('The run handed on no govulncheck results, so nothing is uploaded.');
+              return;
+            }
+
+            if (run.event === 'pull_request') {
+              const pulls = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: 'open', per_page: 100,
+              });
+              const numbers = pulls
+                .filter((pull) => pull.head.sha === run.head_sha
+                  && pull.head.repo?.full_name === run.head_repository.full_name
+                  && pull.head.ref === run.head_branch)
+                .map((pull) => pull.number);
+              if (numbers.length !== 1) {
+                core.notice(`${numbers.length} open pull requests match the head of the run, so nothing is uploaded.`);
+                return;
+              }
+              core.setOutput('ref', `refs/pull/${numbers[0]}/head`);
+            } else {
+              core.setOutput('ref', `refs/heads/${context.payload.repository.default_branch}`);
+            }
+            core.setOutput('artifacts', JSON.stringify(artifacts));
 
   # Runs nothing from the repository; see the top. The artifact's name passed the contract in the
   # find job, and each file is checked and its tool and category overwritten before it is sent.
