@@ -10,4 +10,8 @@ triggers:
 interface:
   inputs: {}
   outputs: {}
+uses:
+  - job: find
+    step: pull-request
+    uses: .github/actions/workflow-run-pr
 consumers: []
