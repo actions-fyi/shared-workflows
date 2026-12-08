@@ -178,75 +178,91 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
       - name: Upload Vulnerability Results
+        uses: actions/github-script@v9.0.0
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          COMMIT: ${{ github.event.workflow_run.head_sha }}
           REF: ${{ needs.find.outputs.ref }}
           LABEL: ${{ matrix.results.label }}
-        run: |
-          shopt -s nullglob
-          files=("$RUNNER_TEMP"/vulncheck/*.sarif)
-          if (( ${#files[@]} == 0 )); then
-            echo "::notice::The artifact holds no SARIF file, so nothing is uploaded."
-            exit 0
-          fi
-          if (( ${#files[@]} > MAX_FILES )); then
-            echo "::error::The artifact holds more than $MAX_FILES SARIF files."
-            exit 1
-          fi
-          failed=0
-          for file in "${files[@]}"; do
-            name="${file##*/}"
-            name="${name%.sarif}"
-            if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
-              echo "::warning::A file of the artifact is left out: its name doesn't follow the contract."
-              continue
-            fi
-            if [[ -L "$file" || ! -f "$file" ]]; then
-              echo "::error::$name.sarif isn't a regular file."
-              failed=1
-              continue
-            fi
-            if (( $(stat --format %s "$file") > MAX_SARIF_BYTES )); then
-              echo "::error::$name.sarif is larger than $MAX_SARIF_BYTES bytes."
-              failed=1
-              continue
-            fi
-            category="govulncheck/$LABEL/$name"
-            if ! jq -c --arg category "$category" '
-                if (.runs | type) == "array" and (.runs | length) == 1 then
-                  .runs[0].tool.driver.name = "govulncheck"
-                  | .runs[0].automationDetails = {id: ($category + "/")}
-                else
-                  error("not one run")
-                end' "$file" > "$RUNNER_TEMP/results.sarif" 2> /dev/null; then
-              echo "::error::$name.sarif isn't SARIF with one run."
-              failed=1
-              continue
-            fi
-            gzip --stdout "$RUNNER_TEMP/results.sarif" | base64 --wrap 0 > "$RUNNER_TEMP/results.b64"
-            jq -n --rawfile sarif "$RUNNER_TEMP/results.b64" --arg commit "$COMMIT" --arg ref "$REF" \
-              '{commit_sha: $commit, ref: $ref, sarif: $sarif}' > "$RUNNER_TEMP/payload.json"
-            if ! id="$(gh api --method POST "repos/$REPOSITORY/code-scanning/sarifs" \
-                --input "$RUNNER_TEMP/payload.json" --jq '.id // empty')" || [[ -z "$id" ]]; then
-              echo "::error::Code scanning didn't take the results of $category."
-              failed=1
-              continue
-            fi
-            status=""
-            for _ in {1..30}; do
-              status="$(gh api "repos/$REPOSITORY/code-scanning/sarifs/$id" --jq '.processing_status // ""')"
-              [[ "$status" == pending || -z "$status" ]] || break
-              sleep 5
-            done
-            case "$status" in
-              complete) echo "::notice::Code scanning processed the results of $category." ;;
-              failed)
-                echo "::error::Code scanning couldn't process the results of $category. Its errors are at repos/$REPOSITORY/code-scanning/sarifs/$id of the API."
-                failed=1
-                ;;
-              *) echo "::warning::Code scanning took the results of $category but hadn't processed them after 150 seconds." ;;
-            esac
-          done
-          exit "$failed"
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const zlib = require('zlib');
+            const { owner, repo } = context.repo;
+            const commit_sha = context.payload.workflow_run.head_sha;
+            const { REF: ref, LABEL: label } = process.env;
+            const maxBytes = Number(process.env.MAX_SARIF_BYTES);
+            const maxFiles = Number(process.env.MAX_FILES);
+            const dir = path.join(process.env.RUNNER_TEMP, 'vulncheck');
+
+            const files = fs.readdirSync(dir).filter((file) => file.endsWith('.sarif')).sort();
+            if (files.length === 0) {
+              core.notice('The artifact holds no SARIF file, so nothing is uploaded.');
+              return;
+            }
+            if (files.length > maxFiles) {
+              core.setFailed(`The artifact holds more than ${maxFiles} SARIF files.`);
+              return;
+            }
+            let failed = false;
+            for (const file of files) {
+              const name = file.slice(0, -'.sarif'.length);
+              if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+                core.warning('A file of the artifact is left out: its name doesn\'t follow the contract.');
+                continue;
+              }
+              const stat = fs.lstatSync(path.join(dir, file));
+              if (!stat.isFile()) {
+                core.error(`${file} isn't a regular file.`);
+                failed = true;
+                continue;
+              }
+              if (stat.size > maxBytes) {
+                core.error(`${file} is larger than ${maxBytes} bytes.`);
+                failed = true;
+                continue;
+              }
+              const category = `govulncheck/${label}/${name}`;
+              let sarif;
+              try {
+                sarif = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
+              } catch {
+                sarif = null;
+              }
+              if (!Array.isArray(sarif?.runs) || sarif.runs.length !== 1) {
+                core.error(`${file} isn't SARIF with one run.`);
+                failed = true;
+                continue;
+              }
+              const [run] = sarif.runs;
+              run.tool = { ...run.tool, driver: { ...run.tool?.driver, name: 'govulncheck' } };
+              run.automationDetails = { id: `${category}/` };
+
+              let id;
+              try {
+                ({ data: { id } } = await github.rest.codeScanning.uploadSarif({
+                  owner, repo, commit_sha, ref,
+                  sarif: zlib.gzipSync(JSON.stringify(sarif)).toString('base64'),
+                }));
+              } catch (error) {
+                core.error(`Code scanning didn't take the results of ${category}: ${error.message}`);
+                failed = true;
+                continue;
+              }
+              let status = '';
+              for (let attempt = 0; attempt < 30; attempt += 1) {
+                ({ data: { processing_status: status = '' } } = await github.rest.codeScanning.getSarif({
+                  owner, repo, sarif_id: id,
+                }));
+                if (status && status !== 'pending') break;
+                await new Promise((resolve) => setTimeout(resolve, 5000));
+              }
+              if (status === 'complete') {
+                core.notice(`Code scanning processed the results of ${category}.`);
+              } else if (status === 'failed') {
+                core.error(`Code scanning couldn't process the results of ${category}. Its errors are at repos/${owner}/${repo}/code-scanning/sarifs/${id} of the API.`);
+                failed = true;
+              } else {
+                core.warning(`Code scanning took the results of ${category} but hadn't processed them after 150 seconds.`);
+              }
+            }
+            if (failed) core.setFailed('Some vulnerability results weren\'t uploaded.');
