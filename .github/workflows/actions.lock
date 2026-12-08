@@ -112,6 +112,7 @@ workflows:
         - 'pnpm/action-setup@v6.1.1'
     '.github/workflows/_vulncheck-upload.yml':
         - 'actions/download-artifact@v8.0.2'
+        - 'actions/github-script@v9.0.0'
     '.github/workflows/_zizmor.yml':
         - 'actions/checkout@v7.0.1'
         - 'zizmorcore/zizmor-action@v0.9.2'
