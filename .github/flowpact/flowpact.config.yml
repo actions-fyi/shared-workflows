@@ -11,14 +11,11 @@ impact:
 
 # The keys of the runtime-computed matrices, so flowpact checks every matrix.* read of these jobs
 # instead of reporting them as unverifiable (FP403). _go.yml's project job builds one matrix for
-# its check, lint, vulncheck and api jobs, with these keys in every entry; see its Find Modules
-# step.
+# its check, lint and api jobs, with these keys in every entry; see its Find Modules step.
 matrixShapes:
   .github/workflows/_go.yml#check:
     keys: [name, directory, modules, workspace, version-file, task-tool]
   .github/workflows/_go.yml#lint:
-    keys: [name, directory, modules, workspace, version-file, task-tool]
-  .github/workflows/_go.yml#vulncheck:
     keys: [name, directory, modules, workspace, version-file, task-tool]
   .github/workflows/_go.yml#api:
     keys: [name, directory, modules, workspace, version-file, task-tool]

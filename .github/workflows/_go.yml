@@ -48,6 +48,15 @@ name: Test
 # - vet: go vet ./...
 # - build: go build ./...
 # - test: go test -race ./..., with a coverage profile.
+# - vulncheck: govulncheck ./..., against the Go vulnerability database at vuln.go.dev. It fails
+#   only where the module's code calls a vulnerable function, of a dependency or of the standard
+#   library of the job's Go, which is the Go the repository builds with: a vulnerable module the
+#   code requires or imports without calling the function is listed in the log, and doesn't fail.
+#   In a public repository it also writes the full results as SARIF, which the job hands on for
+#   _vulncheck-upload.yml to upload to code scanning from a run of its own; see there for the
+#   artifact's contract. A private or internal repository has code scanning only with GitHub Code
+#   Security, so there the log and the job summary are the report. Where the egress firewall
+#   enforces, the repository's .github/egress-firewall.yaml must allow vuln.go.dev.
 # Every check runs even after one failed, so a pull request sees all its failures at once; the job
 # summary lists each result. The lint job runs golangci-lint on each module, in parallel with the
 # checks, with the repository's .golangci.yml, .golangci.yaml, .golangci.toml or .golangci.json,
@@ -55,26 +64,15 @@ name: Test
 # the Taskfile's to do. setup-go's problem matcher turns the file:line:column messages of all of
 # them into annotations.
 #
-# Vulnerabilities, in Go mode too: the vulncheck job runs govulncheck on each module, in parallel
-# with the checks, against the Go vulnerability database at vuln.go.dev. It fails only where the
-# module's code calls a vulnerable function, of a dependency or of the standard library of the
-# job's Go, which is the Go the repository builds with: a vulnerable module the code requires or
-# imports without calling the function is listed in the log, and doesn't fail. In a public
-# repository it also hands on the full results as SARIF, which _vulncheck-upload.yml uploads to
-# code scanning from a run of its own; see there for the artifact's contract. A private or
-# internal repository has code scanning only with GitHub Code Security, so there the log and the
-# job summary are the report. Where the egress firewall enforces, the repository's
-# .github/egress-firewall.yaml must allow vuln.go.dev.
-#
 # Both modes then fail when a tracked file changed: generated files that weren't committed, or a
 # task that rewrote go.mod. Untracked files are ignored, since build output often isn't in
 # .gitignore.
 #
 # Go comes from setup-go, in the version of go.work for a workspace and of each go.mod otherwise:
 # its toolchain directive, else its go directive. setup-go sets GOTOOLCHAIN=local, so the repository
-# runs on that Go. The tools this workflow installs, golangci-lint, Task without a tool directive,
-# and gocover-cobertura, run with GOTOOLCHAIN=auto instead: they need a newer Go than many
-# repositories, which the go command fetches as a module, verified like the others.
+# runs on that Go. The tools this workflow installs, golangci-lint, govulncheck, Task without a
+# tool directive, and gocover-cobertura, run with GOTOOLCHAIN=auto instead: they need a newer
+# Go than many repositories, which the go command fetches as a module, verified like the others.
 #
 # Private modules aren't supported: the check holds no token that could read them, and the module
 # proxy and the checksum database don't serve them. Private repositories are: the checkout uses the
@@ -99,8 +97,7 @@ name: Test
 #   the repository's cache quota and evict the default branch's. The go command trims entries
 #   unused for a few days by itself. A repository that only runs this from the org ruleset, on pull
 #   requests, gets no build cache: the template's push run is what saves it.
-# - Tools: the installed binaries, keyed on their versions: the check job's, golangci-lint and
-#   govulncheck each in a cache of their own.
+# - Tools: the installed binaries, keyed on their versions.
 # - golangci-lint's analysis cache, keyed like the builds and saved like them.
 # The go command checks every module it downloads against go.sum and the checksum database, and
 # installs tools only after the same check. A build cache entry is keyed on the hash of its inputs.
@@ -148,7 +145,7 @@ name: Test
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
-#   contents: read       # project: list the modules; check, lint, vulncheck, api: check out
+#   contents: read       # project: list the modules; check, lint, api: check the repository out
 #   pull-requests: read  # api-level: read the pull request's title (_api-level.yml)
 on:
   workflow_call:
@@ -171,17 +168,12 @@ on:
       checks:
         description: >-
           The plain Go checks to run on each module, in this order, separated by spaces or commas:
-          any of verify, tidy, format, vet, build and test.
+          any of verify, tidy, format, vet, build, test and vulncheck.
         type: string
         required: false
-        default: verify tidy format vet build test
+        default: verify tidy format vet build test vulncheck
       lint:
         description: Whether to run golangci-lint on each module, in Go mode.
-        type: boolean
-        required: false
-        default: true
-      vulncheck:
-        description: Whether to run govulncheck on each module, in Go mode.
         type: boolean
         required: false
         default: true
@@ -477,6 +469,7 @@ jobs:
           slug="${DIRECTORY//[^A-Za-z0-9_-]/-}"
           # The tools this job installs before the repository's code runs.
           tools=(gocover-cobertura@"$GOCOVER_COBERTURA_VERSION")
+          [[ "$MODE" == go ]] && tools+=(govulncheck@"$GOVULNCHECK_VERSION")
           [[ "$MODE" == task && "$TASK_TOOL" != true ]] && tools+=(task@"$TASK_VERSION")
           tools_key="$(echo "${tools[*]}" | sha256sum | cut -c1-16)"
           os="${RUNNER_OS}-${RUNNER_ARCH}"
@@ -534,6 +527,9 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           go install "github.com/boumenot/gocover-cobertura@$GOCOVER_COBERTURA_VERSION"
+          if [[ "$MODE" == go ]]; then
+            go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
+          fi
           if [[ "$MODE" == task && "$TASK_TOOL" != true ]]; then
             go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
           fi
@@ -557,18 +553,24 @@ jobs:
           fi
           "${task[@]}" --output group --output-group-begin '::group::task {{.TASK}}' \
             --output-group-end '::endgroup::' "$TASK"
+      # vulncheck: govulncheck exits with 3 where the code calls a vulnerable function, and lists
+      # the call stacks. In a public repository a second run writes SARIF, which exits with 0
+      # whatever it finds. The paths of the module's own files in it are relative to the module, so
+      # they are made relative to the repository's root, which code scanning resolves them
+      # against; those of the module cache and of Go's own sources are left as they are.
       - name: Run Checks
         if: env.MODE == 'go'
         env:
           CHECKS: ${{ inputs.checks }}
           DIRECTORY: ${{ matrix.directory }}
+          PUBLIC: ${{ !github.event.repository.private }}
         run: |
           read -r -a names <<< "${CHECKS//,/ }"
           for name in "${names[@]}"; do
             case "$name" in
-              verify | tidy | format | vet | build | test) ;;
+              verify | tidy | format | vet | build | test | vulncheck) ;;
               *)
-                echo "::error::$name isn't a check. The checks are verify, tidy, format, vet, build and test."
+                echo "::error::$name isn't a check. The checks are verify, tidy, format, vet, build, test and vulncheck."
                 exit 1
                 ;;
             esac
@@ -576,7 +578,7 @@ jobs:
           version="$(go env GOVERSION)"
           minor="${version#go1.}"
           minor="${minor%%[.a-z]*}"
-          mkdir -p "$RUNNER_TEMP/coverage"
+          mkdir -p "$RUNNER_TEMP/coverage" "$RUNNER_TEMP/vulncheck"
           failed=0
           index=0
           {
@@ -620,6 +622,33 @@ jobs:
                   (cd "$module" && go test -race -covermode=atomic \
                     -coverprofile="$RUNNER_TEMP/coverage/$index.out" ./...) || status=$?
                   ;;
+                vulncheck)
+                  (cd "$module" && govulncheck ./...) || status=$?
+                  if (( status == 3 )); then
+                    where="$shown"
+                    [[ "$where" == "." ]] && where="the repository's root"
+                    echo "::error::The module in $where calls vulnerable code. See govulncheck's output above for the vulnerabilities, their fixed versions and the calls."
+                  fi
+                  if [[ "$PUBLIC" == true ]]; then
+                    # The module's directory under the job's, as a file name: root for the job's own.
+                    sarif="${module#./}"
+                    [[ "$sarif" == "." ]] && sarif=root
+                    sarif="${sarif//[^A-Za-z0-9_-]/-}"
+                    prefix="$shown"
+                    [[ "$prefix" == "." ]] && prefix=""
+                    if (cd "$module" && govulncheck -format sarif ./...) > "$RUNNER_TEMP/vulncheck.sarif" \
+                      && jq --arg prefix "$prefix" '
+                        (.. | objects | select(.uriBaseId == "%SRCROOT%" and (.uri | type) == "string")) |= (
+                          .uri = (if $prefix == "" then .uri else $prefix + "/" + .uri end)
+                          | del(.uriBaseId))' \
+                        "$RUNNER_TEMP/vulncheck.sarif" > "$RUNNER_TEMP/vulncheck/$sarif.sarif"; then
+                      :
+                    else
+                      rm -f -- "$RUNNER_TEMP/vulncheck/$sarif.sarif"
+                      echo "::warning::govulncheck couldn't write its SARIF results for $shown, so code scanning doesn't get them."
+                    fi
+                  fi
+                  ;;
               esac
               echo "::endgroup::"
               if (( status == 0 )); then
@@ -632,6 +661,37 @@ jobs:
             done
           done
           exit "$failed"
+      # Also after failed checks: the results of a module that calls vulnerable code matter most.
+      # A symlink is refused, as the artifact would carry whatever it points to on the runner.
+      - name: Name Vulnerability Results
+        id: vulncheck
+        if: ${{ !cancelled() && env.MODE == 'go' && !github.event.repository.private }}
+        env:
+          DIRECTORY: ${{ matrix.directory }}
+        run: |
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/vulncheck/*.sarif)
+          (( ${#files[@]} > 0 )) || exit 0
+          for file in "${files[@]}"; do
+            [[ -f "$file" && ! -L "$file" ]] || {
+              echo "::error::${file##*/} isn't a regular file."
+              exit 1
+            }
+          done
+          slug="${DIRECTORY#./}"
+          slug="${slug%/}"
+          [[ "$slug" == "." ]] && slug=""
+          slug="${slug//[^A-Za-z0-9_-]/-}"
+          echo "artifact=vulncheck.go${slug:+.$slug}" >> "$GITHUB_OUTPUT"
+      - name: Upload Vulnerability Results
+        if: ${{ !cancelled() && steps.vulncheck.outputs.artifact != '' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.vulncheck.outputs.artifact }}
+          path: ${{ runner.temp }}/vulncheck/*.sarif
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
       - name: Check for Changed Files
         if: ${{ !cancelled() }}
         run: |
@@ -881,195 +941,6 @@ jobs:
           path: ${{ steps.cache.outputs.lint-cache }}
           key: ${{ steps.cache.outputs.lint-key }}
 
-  # Runs govulncheck on each module; see Vulnerabilities at the top. Loading the packages compiles
-  # them for their types, cgo included, which runs the pull request's code no more than the check
-  # job's build does, so this job holds the same read-only token.
-  vulncheck:
-    name: Vulncheck ${{ matrix.name }}
-    needs: project
-    if: needs.project.outputs.check == 'true' && needs.project.outputs.mode == 'go' && inputs.vulncheck
-    # A private or internal repository runs this on BuildPulse's runner, which has no egress
-    # firewall.
-    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
-    timeout-minutes: 15
-    concurrency:
-      group: go-vulncheck-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}-${{ matrix.directory }}
-      cancel-in-progress: true
-    permissions:
-      contents: read # Check the repository out
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.project.outputs.matrix) }}
-    defaults:
-      run:
-        shell: bash
-        working-directory: ${{ matrix.directory }}
-    env:
-      MODULES: ${{ matrix.modules }}
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set Up Go
-        id: go
-        uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: ${{ matrix.version-file }}
-          cache: false
-      # The same module and build caches as the check job, restored only: that job saves them.
-      - name: Prepare Caches
-        id: cache
-        env:
-          WORKSPACE: ${{ matrix.workspace }}
-          GO_VERSION: ${{ steps.go.outputs.go-version }}
-          DIRECTORY: ${{ matrix.directory }}
-        run: |
-          sums=()
-          for module in $MODULES; do
-            [[ -f "$module/go.sum" ]] && sums+=("$module/go.sum")
-          done
-          [[ "$WORKSPACE" == true && -f go.work.sum ]] && sums+=(go.work.sum)
-          hash="$(cat -- "${sums[@]}" /dev/null | sha256sum | cut -c1-16)"
-          slug="${DIRECTORY//[^A-Za-z0-9_-]/-}"
-          os="${RUNNER_OS}-${RUNNER_ARCH}"
-          tools_key="$(echo "govulncheck@$GOVULNCHECK_VERSION" | sha256sum | cut -c1-16)"
-          {
-            echo "modules-key=go-mod-$os-$hash"
-            echo "modules-prefix=go-mod-$os-"
-            echo "build-prefix=go-build-$os-go$GO_VERSION-$slug-"
-            echo "tools-key=go-tools-$os-$tools_key"
-            echo "gomodcache=$(go env GOMODCACHE)"
-            echo "gocache=$(go env GOCACHE)"
-            echo "tools=$RUNNER_TEMP/go-tools"
-          } >> "$GITHUB_OUTPUT"
-          echo "$RUNNER_TEMP/go-tools" >> "$GITHUB_PATH"
-      - name: Restore Module Cache
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: ${{ steps.cache.outputs.gomodcache }}
-          key: ${{ steps.cache.outputs.modules-key }}
-          restore-keys: ${{ steps.cache.outputs.modules-prefix }}
-      - name: Restore Build Cache
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: ${{ steps.cache.outputs.gocache }}
-          key: ${{ steps.cache.outputs.build-prefix }}
-          restore-keys: ${{ steps.cache.outputs.build-prefix }}
-      - name: Restore Tools
-        id: tools
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: ${{ steps.cache.outputs.tools }}
-          key: ${{ steps.cache.outputs.tools-key }}
-      # govulncheck from the module proxy, verified by the checksum database. It's built with the Go
-      # it asks for, through GOTOOLCHAIN=auto, which is at least the Go of the code it checks, so
-      # it can read that code.
-      - name: Install govulncheck
-        if: steps.tools.outputs.cache-hit != 'true'
-        env:
-          GOBIN: ${{ steps.cache.outputs.tools }}
-          GOTOOLCHAIN: auto
-        working-directory: ${{ runner.temp }}
-        run: go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
-      - name: Save Tools
-        if: steps.tools.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
-        with:
-          path: ${{ steps.cache.outputs.tools }}
-          key: ${{ steps.cache.outputs.tools-key }}
-      # The text run decides: govulncheck exits with 3 where the code calls a vulnerable function,
-      # and lists the call stacks. In a public repository a second run writes SARIF, which exits
-      # with 0 whatever it finds. The paths of the module's own files in it are relative to the
-      # module, so they are made relative to the repository's root, which code scanning resolves
-      # them against; those of the module cache and of Go's own sources are left as they are.
-      - name: Run govulncheck
-        env:
-          DIRECTORY: ${{ matrix.directory }}
-          PUBLIC: ${{ !github.event.repository.private }}
-        run: |
-          failed=0
-          out="$RUNNER_TEMP/vulncheck"
-          mkdir -p "$out"
-          {
-            echo "### govulncheck $GOVULNCHECK_VERSION, $(go env GOVERSION)"
-            echo
-            echo "| Module | Result |"
-            echo "| --- | --- |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          for module in $MODULES; do
-            shown="$DIRECTORY"
-            [[ "$module" != "." ]] && shown="${DIRECTORY%/}/$module"
-            shown="${shown#./}"
-            where="$shown"
-            [[ "$where" == "." ]] && where="the repository's root"
-            status=0
-            echo "::group::govulncheck in $shown"
-            (cd "$module" && govulncheck ./...) || status=$?
-            echo "::endgroup::"
-            case "$status" in
-              0) echo "| \`$shown\` | passed |" >> "$GITHUB_STEP_SUMMARY" ;;
-              3)
-                echo "| \`$shown\` | **calls vulnerable code** |" >> "$GITHUB_STEP_SUMMARY"
-                echo "::error::The module in $where calls vulnerable code. See govulncheck's output above for the vulnerabilities, their fixed versions and the calls."
-                failed=1
-                ;;
-              *)
-                echo "| \`$shown\` | **failed** (exit code $status) |" >> "$GITHUB_STEP_SUMMARY"
-                echo "::error::govulncheck failed in $where. See its output above."
-                failed=1
-                ;;
-            esac
-            if [[ "$PUBLIC" == true ]]; then
-              # The module's directory under the job's, as a file name: root for the job's own.
-              name="${module#./}"
-              [[ "$name" == "." ]] && name=root
-              name="${name//[^A-Za-z0-9_-]/-}"
-              prefix="$shown"
-              [[ "$prefix" == "." ]] && prefix=""
-              if (cd "$module" && govulncheck -format sarif ./...) > "$RUNNER_TEMP/vulncheck.sarif"; then
-                jq --arg prefix "$prefix" '
-                  (.. | objects | select(.uriBaseId == "%SRCROOT%" and (.uri | type) == "string")) |= (
-                    .uri = (if $prefix == "" then .uri else $prefix + "/" + .uri end)
-                    | del(.uriBaseId))' \
-                  "$RUNNER_TEMP/vulncheck.sarif" > "$out/$name.sarif"
-              else
-                echo "::warning::govulncheck couldn't write its SARIF results for $where, so code scanning doesn't get them."
-              fi
-            fi
-          done
-          exit "$failed"
-      # Also after a failed check: the results of a module that calls vulnerable code matter most.
-      # A symlink is refused, as the artifact would carry whatever it points to on the runner.
-      - name: Name SARIF Results
-        id: sarif
-        if: ${{ !cancelled() && !github.event.repository.private }}
-        env:
-          DIRECTORY: ${{ matrix.directory }}
-        run: |
-          shopt -s nullglob
-          files=("$RUNNER_TEMP"/vulncheck/*.sarif)
-          (( ${#files[@]} > 0 )) || exit 0
-          for file in "${files[@]}"; do
-            [[ -f "$file" && ! -L "$file" ]] || {
-              echo "::error::${file##*/} isn't a regular file."
-              exit 1
-            }
-          done
-          slug="${DIRECTORY#./}"
-          slug="${slug%/}"
-          [[ "$slug" == "." ]] && slug=""
-          slug="${slug//[^A-Za-z0-9_-]/-}"
-          echo "artifact=vulncheck.go${slug:+.$slug}" >> "$GITHUB_OUTPUT"
-      - name: Upload SARIF Results
-        if: ${{ !cancelled() && steps.sarif.outputs.artifact != '' }}
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: ${{ steps.sarif.outputs.artifact }}
-          path: ${{ runner.temp }}/vulncheck/*.sarif
-          retention-days: 1
-          if-no-files-found: error
-          overwrite: true
 
   # How the pull request changes the exported API of each module; see API level at the top. A
   # module that can't be compared counts as unchanged, so only a failure to find or check out the
