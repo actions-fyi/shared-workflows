@@ -97,10 +97,11 @@ jobs:
       # The ref the results are uploaded to.
       ref: ${{ steps.find.outputs.ref }}
     steps:
-      # The pull request is found by its head, as in _coverage.yml: a head SHA alone can match
-      # several pull requests, so the head repository and branch must match too, and anything but
-      # exactly one match uploads nothing rather than upload to the wrong pull request.
-      #
+      # The pull request is found by its head; see the action. Anything but exactly one match finds
+      # none, and then nothing is uploaded rather than upload to the wrong pull request.
+      - name: Find Pull Request
+        id: pull-request
+        uses: $/.github/actions/workflow-run-pr
       # An artifact whose name doesn't match the contract is left out, and only counted: its name
       # is the pull request's text.
       - name: Find Vulnerability Results
@@ -110,9 +111,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_EVENT: ${{ github.event.workflow_run.event }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          NUMBER: ${{ steps.pull-request.outputs.number }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           echo "artifacts=[]" >> "$GITHUB_OUTPUT"
@@ -139,15 +138,11 @@ jobs:
           fi
 
           if [[ "$RUN_EVENT" == pull_request ]]; then
-            numbers="$(gh api --paginate "repos/$REPOSITORY/pulls?state=open&per_page=100" \
-              | jq -s -c --arg sha "$HEAD_SHA" --arg repository "$HEAD_REPOSITORY" --arg ref "$HEAD_BRANCH" \
-                '[.[][] | select(.head.sha == $sha and .head.repo.full_name == $repository and .head.ref == $ref) | .number]')"
-            count="$(jq 'length' <<< "$numbers")"
-            if (( count != 1 )); then
-              echo "::notice::$count open pull requests match the head of the run, so nothing is uploaded."
+            if [[ -z "$NUMBER" ]]; then
+              echo "::notice::No single open pull request matches the head of the run, so nothing is uploaded."
               exit 0
             fi
-            echo "ref=refs/pull/$(jq '.[0]' <<< "$numbers")/head" >> "$GITHUB_OUTPUT"
+            echo "ref=refs/pull/$NUMBER/head" >> "$GITHUB_OUTPUT"
           else
             echo "ref=refs/heads/$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
           fi

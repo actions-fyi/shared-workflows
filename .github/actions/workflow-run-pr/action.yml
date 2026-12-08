@@ -1,0 +1,53 @@
+name: Find the Pull Request of a Workflow Run
+description: >-
+  Finds the open pull request whose head is the head of the workflow_run that started this run,
+  for workflows that report on another run's results.
+# A composite action of actions-fyi/shared-workflows, shared by the workflow_run listeners'
+# reusable workflows: _coverage.yml and _vulncheck-upload.yml. They call it with
+# `$/.github/actions/workflow-run-pr`, which resolves to this repository at the commit of the
+# calling workflow.
+#
+# A head SHA alone can match several pull requests, so the head repository and branch must match
+# too, and anything but exactly one match finds none, with a notice: reporting nothing is better
+# than reporting on the wrong pull request. A newer push no longer matches, and its own run takes
+# over. The head comes from the event, never from the run's artifacts, so a pull request can only
+# be found for its own run.
+#
+# Only for a run of the pull_request event. For any other event it finds nothing, and says nothing.
+#
+# The token must be able to read the repository's pull requests: pull-requests: read.
+inputs:
+  token:
+    description: A token that can read the repository's pull requests.
+    required: false
+    default: ${{ github.token }}
+outputs:
+  number:
+    description: >-
+      The number of the pull request, or empty when the run isn't a pull request's or doesn't
+      match exactly one open pull request.
+    value: ${{ steps.find.outputs.number }}
+runs:
+  using: composite
+  steps:
+    - name: Find Pull Request
+      id: find
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        REPOSITORY: ${{ github.repository }}
+        RUN_EVENT: ${{ github.event.workflow_run.event }}
+        HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+      run: |
+        [[ "$RUN_EVENT" == pull_request ]] || exit 0
+        numbers="$(gh api --paginate "repos/$REPOSITORY/pulls?state=open&per_page=100" \
+          | jq -s -c --arg sha "$HEAD_SHA" --arg repository "$HEAD_REPOSITORY" --arg ref "$HEAD_BRANCH" \
+            '[.[][] | select(.head.sha == $sha and .head.repo.full_name == $repository and .head.ref == $ref) | .number]')"
+        count="$(jq 'length' <<< "$numbers")"
+        if (( count != 1 )); then
+          echo "::notice::$count open pull requests match the head of the run, so none is taken."
+          exit 0
+        fi
+        echo "number=$(jq '.[0]' <<< "$numbers")" >> "$GITHUB_OUTPUT"
