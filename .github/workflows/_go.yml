@@ -941,7 +941,6 @@ jobs:
           path: ${{ steps.cache.outputs.lint-cache }}
           key: ${{ steps.cache.outputs.lint-key }}
 
-
   # How the pull request changes the exported API of each module; see API level at the top. A
   # module that can't be compared counts as unchanged, so only a failure to find or check out the
   # two versions fails this job.
