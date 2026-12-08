@@ -208,7 +208,9 @@ defaults:
 jobs:
   project:
     name: Find Modules
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 5
     permissions:
       contents: read # List the modules and read go.work and the Taskfile
@@ -400,7 +402,9 @@ jobs:
     name: ${{ matrix.name }}
     needs: project
     if: needs.project.outputs.check == 'true'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 4 vCPUs and 16 GB there, for go test -race.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-4x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 30
     # The group holds the commit, so only a job of the same commit is cancelled, such as an attempt
     # a re-run replaces. Keyed on the ref alone, a job of an older push that started late, behind a
@@ -715,7 +719,9 @@ jobs:
     name: Lint ${{ matrix.name }}
     needs: project
     if: needs.project.outputs.check == 'true' && needs.project.outputs.mode == 'go' && inputs.lint
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 4 vCPUs and 16 GB there, which golangci-lint uses in full.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-4x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 20
     concurrency:
       group: go-lint-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}-${{ matrix.directory }}
@@ -863,7 +869,9 @@ jobs:
     name: API ${{ matrix.name }}
     needs: project
     if: github.event_name == 'pull_request' && needs.project.outputs.check == 'true'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs there, to build apilevel.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 20
     concurrency:
       group: go-api-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}-${{ matrix.directory }}

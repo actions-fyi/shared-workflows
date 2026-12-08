@@ -110,7 +110,9 @@ jobs:
   resolve:
     name: Find Pull Request
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.run_attempt == 1
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     permissions:
       pull-requests: read # Find the pull request and read its metadata
       actions: read # Find the pull request's earlier runs, for its first run
@@ -214,7 +216,9 @@ jobs:
       || needs.resolve.outputs.title-valid == 'false'
       || needs.resolve.outputs.write-description == 'true'
       || (needs.resolve.outputs.first-run == 'true' && needs.resolve.outputs.title-valid == 'true')
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     permissions:
       pull-requests: read # Read the title, body, commits and diff
     env:
@@ -277,7 +281,9 @@ jobs:
     needs: [resolve, guard]
     # Only once: later pushes don't re-label, and labels set by people stay.
     if: needs.resolve.outputs.unlabeled == 'true' && needs.guard.outputs.verdict == 'clean'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
     concurrency:
       group: pr-metadata-labels-${{ needs.resolve.outputs.number }}
@@ -392,7 +398,9 @@ jobs:
     name: Rewrite PR Title
     needs: [resolve, guard]
     if: needs.resolve.outputs.title-valid == 'false' && needs.guard.outputs.verdict == 'clean'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     # Advisory: a title that stays invalid fails the pull request's own title check.
     continue-on-error: true
     permissions:
@@ -506,7 +514,9 @@ jobs:
     name: Apply PR Title
     needs: [resolve, rewrite, screen-title]
     if: needs.rewrite.outputs.title != ''
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     continue-on-error: true
     concurrency:
       group: pr-metadata-title-${{ needs.resolve.outputs.number }}
@@ -533,7 +543,9 @@ jobs:
     name: Re-run Lint Metadata
     needs: [resolve, apply-title]
     if: needs.apply-title.outputs.applied == 'true'
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     permissions:
       actions: write # Re-run the failed jobs of the Lint Metadata runs
     steps:
@@ -577,7 +589,9 @@ jobs:
       needs.resolve.outputs.first-run == 'true'
       && needs.resolve.outputs.title-valid == 'true'
       && needs.guard.outputs.verdict == 'clean'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
     # Advisory: without an answer, the title stays as it is.
     continue-on-error: true
@@ -675,7 +689,9 @@ jobs:
     name: Apply Title Level
     needs: [resolve, review-level]
     if: needs.review-level.outputs.review != ''
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     # Advisory, like the review.
     continue-on-error: true
@@ -786,7 +802,9 @@ jobs:
     name: Write PR Description
     needs: [resolve, guard]
     if: needs.resolve.outputs.write-description == 'true' && needs.guard.outputs.verdict == 'clean'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     # Advisory: a description is a convenience.
     continue-on-error: true
     # A newer push describes a newer diff, so the older run is cancelled. The screen and post jobs
@@ -901,7 +919,9 @@ jobs:
     name: Post PR Description
     needs: [resolve, description, screen-description]
     if: needs.description.outputs.description != ''
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     continue-on-error: true
     concurrency:
       group: pr-metadata-description-${{ needs.resolve.outputs.number }}

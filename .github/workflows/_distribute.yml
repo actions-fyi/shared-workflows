@@ -59,7 +59,8 @@ jobs:
   verify:
     name: Verify
     # Downloads and verifies the release; runs none of its code.
-    runs-on: ubuntu-26.04
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 15
     permissions:
       contents: read # Download the release's assets
@@ -143,7 +144,8 @@ jobs:
     needs: verify
     if: needs.verify.outputs.images != '[]'
     # Tags an image in the registry through crane; runs none of the repository's code.
-    runs-on: ubuntu-26.04
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 15
     permissions:
       attestations: read # Read the image's attestation
@@ -201,7 +203,8 @@ jobs:
     name: Go Proxy
     needs: verify
     # Reads go.mod through the API and asks the module proxy for one URL.
-    runs-on: ubuntu-26.04
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 15
     permissions:
       contents: read # Read the module path from go.mod

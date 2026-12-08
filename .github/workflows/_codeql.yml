@@ -209,7 +209,9 @@ jobs:
     name: Results
     needs: [languages, analyze, upload]
     if: ${{ always() }}
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     permissions:
       contents: read # The egress firewall reads .github/egress-firewall.yaml with this token
       id-token: write # Exchange the job's OIDC token with Octo STS

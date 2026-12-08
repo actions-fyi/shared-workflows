@@ -76,7 +76,9 @@ defaults:
 jobs:
   fix:
     name: Go
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 4 vCPUs and 16 GB there, which golangci-lint uses in full.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-4x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 20
     concurrency:
       group: gofix-${{ github.ref }}-${{ inputs.working-directory }}

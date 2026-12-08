@@ -111,7 +111,9 @@ jobs:
           && github.event.workflow_run.head_branch == github.event.repository.default_branch
         )
       )
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 5
     permissions:
       actions: read # List the run's artifacts
@@ -227,7 +229,9 @@ jobs:
     name: Report to GitHub
     needs: find
     if: needs.find.outputs.github == 'true' && needs.find.outputs.reports != '[]'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -311,7 +315,9 @@ jobs:
     name: Report to DeepSource
     needs: find
     if: needs.find.outputs.deepsource == 'true' && needs.find.outputs.reports != '[]'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false

@@ -42,7 +42,9 @@ env:
 jobs:
   oxfmt:
     name: oxfmt
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs and 8 GB there, for the install.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
     concurrency:
       group: oxfmt-${{ github.ref }}

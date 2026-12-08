@@ -69,7 +69,9 @@ jobs:
       && github.event.pull_request.user.type != 'Bot'
       && !startsWith(github.head_ref, 'renovate/')
       && !startsWith(github.head_ref, 'dependabot/')
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     permissions:
       issues: read # Read the pull request's comments
       pull-requests: read # Read the pull request, its commits, reviews and review comments
@@ -134,7 +136,9 @@ jobs:
     name: Guard Verdict
     needs: guard
     if: ${{ !cancelled() && needs.guard.result != 'skipped' }}
-    runs-on: ubuntu-26.04 # Runs only its own shell steps; nothing from the pull request runs here
+    # Runs only its own shell steps; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     permissions: {}
     steps:
       - name: Check Verdict
@@ -177,7 +181,9 @@ jobs:
           && !startsWith(github.head_ref, 'dependabot/')
         )
       )
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs and 8 GB there, for the agent.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
     # Advisory: an expired token, an unshared secret or an Anthropic outage must not block merging
     # in every repository the ruleset targets.
     continue-on-error: true
@@ -450,7 +456,9 @@ jobs:
     name: Post Review
     needs: [claude, screen]
     if: needs.claude.outputs.review != ''
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     continue-on-error: true
     concurrency:
       group: claude-review-${{ github.ref }}

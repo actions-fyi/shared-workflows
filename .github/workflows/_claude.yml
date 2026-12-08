@@ -59,7 +59,9 @@ jobs:
         && contains(fromJSON('["OWNER","MEMBER"]'), github.event.review.author_association)) ||
       (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude'))
         && contains(fromJSON('["OWNER","MEMBER"]'), github.event.issue.author_association))
-    runs-on: ubuntu-26.04 # Only calls GitHub's API; nothing from the pull request runs here
+    # Only calls GitHub's API; nothing from the pull request runs here
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     permissions:
       issues: read # Read the issue and its comments
       pull-requests: read # Read the pull request's reviews and review comments
@@ -121,7 +123,9 @@ jobs:
     name: Claude
     needs: guard
     if: needs.guard.outputs.verdict == 'clean'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs and 8 GB there, for the agent and what it runs.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
     concurrency:
       group: claude-${{ github.event.issue.number || github.event.pull_request.number }}
     permissions:

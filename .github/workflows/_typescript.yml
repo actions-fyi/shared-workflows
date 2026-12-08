@@ -156,7 +156,9 @@ defaults:
 jobs:
   project:
     name: Find Package
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 5
     permissions:
       contents: read # Read package.json and the lockfile
@@ -305,7 +307,9 @@ jobs:
     name: TypeScript
     needs: project
     if: needs.project.outputs.check == 'true'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs and 8 GB there, for the package's scripts.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 30
     # The group holds the commit, so only a job of the same commit is cancelled, such as an attempt
     # a re-run replaces. Keyed on the ref alone, a job of an older push that started late, behind a
@@ -495,7 +499,9 @@ jobs:
     name: API Changes
     needs: project
     if: github.event_name == 'pull_request' && needs.project.outputs.api == 'true'
-    runs-on: ubuntu-24.04-firewall
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs and 8 GB there, to build both versions.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 15
     concurrency:
       group: typescript-api-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}
