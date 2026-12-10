@@ -19,6 +19,12 @@ name: GPG Sign
 # The role's only policy allows signing with the release key and reading its public half, nothing
 # else: no export, no decrypt, no other key.
 #
+# Any other ref gets the test key instead: the role release-signing-test, the key test, and no
+# environment. That role accepts only this file in this repository's merge queue,
+# refs/heads/gh-readonly-queue/main/*, where GPG Sign Test runs it before a change to it merges;
+# its policy signs with the test key only. Every other caller on another ref fails to log in. The
+# release key stays out of reach of anything that isn't released.
+#
 # Because OpenBao trusts this file to sign, the file alone decides where the token goes. The
 # OpenBao address, the JWT audience, the auth path and role, the mount, the key name and the key's
 # fingerprint are constants in the job's env, not inputs: a caller that could set the address and
@@ -84,10 +90,11 @@ jobs:
     # firewall. The firewall needs secrets.actions.fyi on the caller's allowlist.
     runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 10
-    # The caller's release environment, limited to v* tags. deployment: false uses it for its
-    # protection rules without recording a deployment for every signature.
+    # On a v* tag, the caller's release environment, limited to v* tags. deployment: false uses it
+    # for its protection rules without recording a deployment for every signature. On any other
+    # ref, no environment: the test role doesn't ask for one.
     environment:
-      name: release
+      name: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
       deployment: false
     permissions:
       contents: read # Let the egress firewall read the repository's policy
@@ -97,11 +104,15 @@ jobs:
       OPENBAO_ADDRESS: https://secrets.actions.fyi
       OPENBAO_JWT_AUDIENCE: https://secrets.actions.fyi
       OPENBAO_AUTH_PATH: github-actions
-      OPENBAO_ROLE: release-signing
       OPENBAO_GPG_MOUNT: gpg
-      RELEASE_KEY: release
-      # The release key's fingerprint, as `bao read gpg/keys/release` shows it.
-      RELEASE_KEY_FINGERPRINT: 104cff17376ec4cdfc797e1a93c2981685216dbf
+      # The release key on a v* tag, the test key on any other ref; see the header. The
+      # fingerprints are as `bao read gpg/keys/<key>` shows them.
+      OPENBAO_ROLE: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'release-signing-test' }}
+      RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || 'test' }}
+      RELEASE_KEY_FINGERPRINT: >-
+        ${{ startsWith(github.ref, 'refs/tags/v')
+        && '104cff17376ec4cdfc797e1a93c2981685216dbf'
+        || 'TODO-set-once-the-test-key-exists' }}
     outputs:
       signatures: ${{ steps.names.outputs.signatures }}
     steps:

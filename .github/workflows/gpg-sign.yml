@@ -1,31 +1,84 @@
 name: GPG Sign Test
-# Tests _gpg-sign.yml, and with it OpenBao's release-signing role, at every release of this
-# repository. Only a release can test it: the role accepts the file at refs/tags/v* only, so a pull
-# request's copy gets no token. A failure here means the release's _gpg-sign.yml can't sign, and
-# callers should stay on the release before it.
+# Tests _gpg-sign.yml against the real OpenBao, in the merge queue, before a change to it merges.
+# The release key is out of reach there: off a v* tag, _gpg-sign.yml logs in as the role
+# release-signing-test, which accepts only that file in this repository's merge queue, and signs
+# with the test key. So the run checks the whole path a release takes, Cloudflare Access, the API
+# Shield schema, the ingress, the JWT role, the policy and the key, without the release key.
 #
-# It calls the sibling with `$/`, so the OIDC token names this tag's _gpg-sign.yml, exactly as a
-# caller pinned to this release would get. It signs a short text naming the tag and commit, once
-# detached and once clearsigned; _gpg-sign.yml verifies each signature against the pinned key
-# before uploading it, so a passing run is the test.
+# It calls the sibling with `$/`, so the OIDC token names the queued _gpg-sign.yml. It signs a
+# short text naming the merge group, once detached and once clearsigned; _gpg-sign.yml verifies
+# each signature against the pinned test key before uploading it, so a passing run is the test.
 #
-# This repository needs a release environment limited to v* tags, as every signing repository
-# does.
+# GPG Sign Verdict is the job to make required, not the calls it checks. A ruleset ignores paths
+# filters, and a required check that never runs would block merging, so the workflow always runs
+# and the changes job decides: only a merge group that changes _gpg-sign.yml or this file signs.
+# A pull request never signs, since OpenBao accepts no pull request's token; its verdict passes,
+# and the merge queue runs the test before the change lands.
 on:
-  push:
-    tags: ["v*"]
+  pull_request:
+  merge_group:
 
 permissions: {}
 
-# One run per tag. A tag can't be pushed twice under the ruleset; a re-run waits for the run
-# before it rather than cancelling it mid-signature.
+# github.ref is refs/pull/<number>/merge for a pull request and a unique
+# refs/heads/gh-readonly-queue/<base>/pr-<number>-<sha> for each merge group entry, so the two never
+# share a group.
 concurrency:
   group: gpg-sign-test-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
+  changes:
+    name: Changed Signing Workflow
+    # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # Compare the changes against the base
+    outputs:
+      sign: ${{ steps.changes.outputs.sign }}
+    steps:
+      # A three-dot compare lists what the merge group adds. The API lists at most 300 files, and a
+      # larger or unlistable change is tested rather than guessed.
+      - name: Find Changed Signing Workflow
+        id: changes
+        if: github.event_name == 'merge_group'
+        uses: actions/github-script@v9.0.0
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        with:
+          script: |
+            const sign = (reason) => {
+              core.notice(reason);
+              core.setOutput('sign', 'true');
+            };
+            let files;
+            try {
+              ({ data: { files = [] } } = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo, basehead: `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`,
+              }));
+            } catch {
+              return sign("The changed files couldn't be listed, so signing is tested.");
+            }
+            if (files.length >= 300) return sign('Too many changed files to list, so signing is tested.');
+            for (const file of files) {
+              for (const path of [file.filename, file.previous_filename]) {
+                if (path === '.github/workflows/_gpg-sign.yml' || path === '.github/workflows/gpg-sign.yml') {
+                  return sign(`${path} changed, so signing is tested.`);
+                }
+              }
+            }
+            core.notice('Neither _gpg-sign.yml nor gpg-sign.yml changed. Nothing to test.');
+
   prepare:
     name: Prepare
+    needs: changes
+    if: needs.changes.outputs.sign == 'true'
     runs-on: ubuntu-24.04-firewall
     timeout-minutes: 5
     permissions:
@@ -33,11 +86,11 @@ jobs:
     steps:
       - name: Write Test File
         env:
-          TAG: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
           SHA: ${{ github.sha }}
         run: |
           mkdir sign-test
-          printf 'GPG sign test of actions-fyi/shared-workflows %s at %s\n' "$TAG" "$SHA" > sign-test/test.txt
+          printf 'GPG sign test of actions-fyi/shared-workflows %s at %s\n' "$REF" "$SHA" > sign-test/test.txt
       - name: Upload Test File
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -51,7 +104,7 @@ jobs:
     # What the sign job of _gpg-sign.yml declares; a called job can't get more.
     permissions:
       contents: read # Let the egress firewall read the repository's policy
-      id-token: write # Request the OIDC token that OpenBao's release-signing role checks
+      id-token: write # Request the OIDC token that OpenBao's JWT role checks
     uses: $/.github/workflows/_gpg-sign.yml
     with:
       artifact: gpg-sign-test
@@ -66,7 +119,7 @@ jobs:
     needs: prepare
     permissions:
       contents: read # Let the egress firewall read the repository's policy
-      id-token: write # Request the OIDC token that OpenBao's release-signing role checks
+      id-token: write # Request the OIDC token that OpenBao's JWT role checks
     uses: $/.github/workflows/_gpg-sign.yml
     with:
       artifact: gpg-sign-test
@@ -75,3 +128,24 @@ jobs:
     secrets:
       CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
       CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+
+  verdict:
+    name: GPG Sign Verdict
+    if: always()
+    needs: [changes, prepare, detached, clearsigned]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # Passes when the changes job passed and every signing job passed or was skipped for want of
+      # a change; fails on any failure or cancellation.
+      - name: Check GPG Sign Verdict
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          failed=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key): \(.value.result)"' <<< "$RESULTS")
+          if [[ -n "$failed" ]] || [[ "$(jq -r .changes.result <<< "$RESULTS")" != success ]]; then
+            echo "::error::The GPG sign test didn't pass: ${failed//$'\n'/, }"
+            exit 1
+          fi
+          echo "Every signing job passed or had nothing to test."
