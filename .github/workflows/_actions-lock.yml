@@ -118,38 +118,44 @@ jobs:
       # other failure to read it leaves the decision to the changed files.
       - name: Find Changed Workflows
         id: changes
+        uses: actions/github-script@v9.0.0
         env:
-          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after }}
-        run: |
-          check() {
-            echo "::notice::$1"
-            echo "check=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          case "$GITHUB_EVENT_NAME" in
-            push)
-              [[ ! "$BASE_SHA" =~ ^0+$ ]] \
-                || check "The push created the branch, so the lockfile is checked."
-              ;;
-          esac
-          lockfile="$(gh api --include "repos/$GITHUB_REPOSITORY/contents/.github/workflows/actions.lock?ref=$HEAD_SHA" 2> /dev/null | head -n 1 || true)"
-          [[ ! "$lockfile" =~ ^HTTP/[0-9.]+\ 404 ]] \
-            || check "There is no .github/workflows/actions.lock, so the check decides whether one is needed."
-          compare="$RUNNER_TEMP/compare.json"
-          gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" > "$compare" \
-            || check "The changed files couldn't be listed, so the lockfile is checked."
-          (( $(jq '.files // [] | length' "$compare") < 300 )) \
-            || check "Too many changed files to list, so the lockfile is checked."
-          while IFS= read -r path; do
-            case "$path" in
-              .github/workflows/* | action.yml | action.yaml | */action.yml | */action.yaml)
-                check "$path changed, so the lockfile is checked."
-                ;;
-            esac
-          done < <(jq -r '.files // [] | .[] | .filename, (.previous_filename // empty)' "$compare")
-          echo "::notice::No workflow or action file changed. Nothing to check."
+        with:
+          script: |
+            const { BASE_SHA: base, HEAD_SHA: head } = process.env;
+            const check = (reason) => {
+              core.notice(reason);
+              core.setOutput('check', 'true');
+            };
+            if (context.eventName === 'push' && /^0+$/.test(base)) {
+              return check('The push created the branch, so the lockfile is checked.');
+            }
+            try {
+              await github.rest.repos.getContent({ ...context.repo, path: '.github/workflows/actions.lock', ref: head });
+            } catch (error) {
+              if (error.status === 404) {
+                return check('There is no .github/workflows/actions.lock, so the check decides whether one is needed.');
+              }
+            }
+            let files;
+            try {
+              ({ data: { files = [] } } = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo, basehead: `${base}...${head}`,
+              }));
+            } catch {
+              return check("The changed files couldn't be listed, so the lockfile is checked.");
+            }
+            if (files.length >= 300) return check('Too many changed files to list, so the lockfile is checked.');
+            for (const file of files) {
+              for (const path of [file.filename, file.previous_filename]) {
+                if (path?.startsWith('.github/workflows/') || /(^|\/)action\.ya?ml$/.test(path ?? '')) {
+                  return check(`${path} changed, so the lockfile is checked.`);
+                }
+              }
+            }
+            core.notice('No workflow or action file changed. Nothing to check.');
 
   check:
     name: Actions Lockfile
@@ -502,39 +508,42 @@ jobs:
       # only moves if nothing was pushed to it since the fix job checked it out. Renovate must list
       # the commit's author, octo-sts[bot], in gitIgnoredAuthors, or it stops updating the branch.
       - name: Commit Fix
+        uses: actions/github-script@v9.0.0
         env:
-          GH_TOKEN: ${{ steps.sts.outputs.token }}
           HEAD_REF: ${{ github.head_ref }}
           HEAD_SHA: ${{ needs.fix.outputs.sha }}
           STAGING: ${{ runner.temp }}/actions-lock-fix
-        run: |
-          additions="$RUNNER_TEMP/additions.json"
-          request="$RUNNER_TEMP/request.json"
-          jq -r '.additions[]' "$STAGING/changes.json" \
-            | while IFS= read -r path; do
-                jq -n --arg path "$path" --rawfile contents <(base64 -w0 -- "$STAGING/files/$path") \
-                  '{path: $path, contents: $contents}'
-              done \
-            | jq -s . > "$additions"
-          jq -n \
-            --arg repo "$GITHUB_REPOSITORY" \
-            --arg branch "$HEAD_REF" \
-            --arg head "$HEAD_SHA" \
-            --arg body "Regenerated with gh actions-lock, so the lockfile and the workflows agree.
-
-          $FIX_TRAILER" \
-            --slurpfile additions "$additions" \
-            '{
-              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
-              variables: {input: {
-                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
-                expectedHeadOid: $head,
-                message: {headline: "ci: update the actions lockfile", body: $body},
-                fileChanges: {additions: $additions[0], deletions: []}
-              }}
-            }' > "$request"
-          if ! oid=$(gh api graphql --input "$request" --jq '.data.createCommitOnBranch.commit.oid'); then
-            echo "::error::Couldn't commit the lockfile fix. If the branch moved since the fix job checked it out, the new push gets its own run."
-            exit 1
-          fi
-          echo "::notice::Committed the lockfile fix as $oid. Its own run checks the result."
+        with:
+          github-token: ${{ steps.sts.outputs.token }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const staging = process.env.STAGING;
+            const { additions } = JSON.parse(fs.readFileSync(path.join(staging, 'changes.json'), 'utf8'));
+            try {
+              const { createCommitOnBranch: { commit } } = await github.graphql(`
+                mutation($input: CreateCommitOnBranchInput!) {
+                  createCommitOnBranch(input: $input) { commit { oid } }
+                }`, { input: {
+                  branch: {
+                    repositoryNameWithOwner: `${context.repo.owner}/${context.repo.repo}`,
+                    branchName: process.env.HEAD_REF,
+                  },
+                  expectedHeadOid: process.env.HEAD_SHA,
+                  message: {
+                    headline: 'ci: update the actions lockfile',
+                    body: 'Regenerated with gh actions-lock, so the lockfile and the workflows agree.'
+                      + `\n\n${process.env.FIX_TRAILER}`,
+                  },
+                  fileChanges: {
+                    additions: additions.map((file) => ({
+                      path: file,
+                      contents: fs.readFileSync(path.join(staging, 'files', file)).toString('base64'),
+                    })),
+                    deletions: [],
+                  },
+                } });
+              core.notice(`Committed the lockfile fix as ${commit.oid}. Its own run checks the result.`);
+            } catch (error) {
+              core.setFailed(`Couldn't commit the lockfile fix: ${error.message}. If the branch moved since the fix job checked it out, the new push gets its own run.`);
+            }

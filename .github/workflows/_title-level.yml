@@ -198,7 +198,6 @@ jobs:
       actions: read # Download the API changes of the triggering run
       pull-requests: read # Read the title, body, commits and diff
     env:
-      GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ needs.resolve.outputs.number }}
     steps:
       - name: Download API Changes
@@ -209,31 +208,44 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
       - name: Collect Pull Request
-        run: |
-          dir="$RUNNER_TEMP/pull-request"
-          mkdir -p "$dir"
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
-          jq -r '.title' "$RUNNER_TEMP/pr.json" > "$dir/title.txt"
-          jq -r '.body // ""' "$RUNNER_TEMP/pr.json" > "$dir/body.txt"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits" > "$RUNNER_TEMP/commits.json"
-          # The full messages, which the guard screens.
-          jq -r '.[] | .commit.message | split("\n") | "- \(.[0])\n\(.[1:] | join("\n") | sub("^\n+"; ""))"' \
-            "$RUNNER_TEMP/commits.json" > "$dir/commits.txt"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
-            --jq '.[] | "\(.filename) +\(.additions) -\(.deletions)"' > "$dir/files.txt"
-          # Very large diffs can't be fetched; the file list still describes them.
-          if gh api -H "Accept: application/vnd.github.diff" "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.diff"; then
-            head -c "$MAX_DIFF_BYTES" "$RUNNER_TEMP/pr.diff" > "$dir/pr.diff"
-          else
-            echo "(The diff is too large to fetch; use files.txt.)" > "$dir/pr.diff"
-          fi
-          # The API changes the check found, as code identifiers; like the diff, not screened. A
-          # pattern that matches one artifact extracts it into the path itself; several, each into a
-          # directory of its own.
-          shopt -s nullglob
-          for report in "$RUNNER_TEMP"/api-levels/report.md "$RUNNER_TEMP"/api-levels/*/report.md; do
-            cat -- "$report"
-          done > "$dir/api.md"
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const dir = path.join(process.env.RUNNER_TEMP, 'pull-request');
+            fs.mkdirSync(dir, { recursive: true });
+            const params = { ...context.repo, pull_number: Number(process.env.PR_NUMBER) };
+            const { data: pr } = await github.rest.pulls.get(params);
+            fs.writeFileSync(path.join(dir, 'title.txt'), `${pr.title}\n`);
+            fs.writeFileSync(path.join(dir, 'body.txt'), `${pr.body ?? ''}\n`);
+            const commits = await github.paginate(github.rest.pulls.listCommits, { ...params, per_page: 100 });
+            // The full messages, which the guard screens.
+            fs.writeFileSync(path.join(dir, 'commits.txt'), commits.map((c) => {
+              const [subject, ...rest] = c.commit.message.split('\n');
+              return `- ${subject}\n${rest.join('\n').replace(/^\n+/, '')}\n`;
+            }).join(''));
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...params, per_page: 100 });
+            fs.writeFileSync(path.join(dir, 'files.txt'), files
+              .map((f) => `${f.filename} +${f.additions} -${f.deletions}\n`).join(''));
+            // Very large diffs can't be fetched; the file list still describes them.
+            try {
+              const { data: diff } = await github.rest.pulls.get({ ...params, mediaType: { format: 'diff' } });
+              fs.writeFileSync(path.join(dir, 'pr.diff'), Buffer.from(diff).subarray(0, Number(process.env.MAX_DIFF_BYTES)));
+            } catch {
+              fs.writeFileSync(path.join(dir, 'pr.diff'), '(The diff is too large to fetch; use files.txt.)\n');
+            }
+            // The API changes the check found, as code identifiers; like the diff, not screened. A
+            // pattern that matches one artifact extracts it into the path itself; several, each into a
+            // directory of its own.
+            const levels = path.join(process.env.RUNNER_TEMP, 'api-levels');
+            const reports = [
+              path.join(levels, 'report.md'),
+              ...(fs.existsSync(levels) ? fs.readdirSync(levels).sort().map((name) => path.join(levels, name, 'report.md')) : []),
+            ];
+            fs.writeFileSync(path.join(dir, 'api.md'), reports
+              .filter((report) => fs.existsSync(report))
+              .map((report) => fs.readFileSync(report, 'utf8')).join(''));
       - name: Upload Pull Request
         uses: actions/upload-artifact@v7.0.2
         with:

@@ -57,101 +57,106 @@ runs:
   steps:
     - name: Find or Create Draft
       id: draft
-      shell: bash
+      uses: actions/github-script@v9.0.0
       env:
-        GH_TOKEN: ${{ inputs.token }}
         MODE: ${{ inputs.mode }}
         TAG: ${{ inputs.tag }}
         PRERELEASE: ${{ inputs.prerelease }}
         RELEASE_ID: ${{ inputs.release-id }}
-        REPOSITORY: ${{ github.repository }}
-      run: |
-        fail() {
-          echo "::error::$1"
-          exit 1
-        }
-        [[ -n "$TAG" ]] || fail "The tag input is empty."
-        [[ -n "$GH_TOKEN" ]] || fail "The token input is empty."
+      with:
+        github-token: ${{ inputs.token }}
+        script: |
+          const { MODE: mode, TAG: tag, PRERELEASE: prerelease, RELEASE_ID: releaseId } = process.env;
+          const { owner, repo } = context.repo;
+          const fail = (message) => core.setFailed(message);
+          if (!tag) return fail('The tag input is empty.');
 
-        # The releases of the tag as {id, draft, body}, oldest first. Every page is read: one page
-        # holds at most 100 releases, and the list is newest first. It runs in a command
-        # substitution, so it returns instead of failing, and the caller fails.
-        releases() {
-          local page=1 batch all='[]'
-          while :; do
-            batch="$(gh api "repos/$REPOSITORY/releases?per_page=100&page=$page")" || return 1
-            all="$(jq -c --argjson all "$all" --arg tag "$TAG" \
-              '$all + [.[] | select(.tag_name == $tag) | {id, draft, body: (.body // "")}]' \
-              <<< "$batch")"
-            [[ "$(jq length <<< "$batch")" -lt 100 ]] && break
-            page=$((page + 1))
-          done
-          jq -c 'sort_by(.id)' <<< "$all"
-        }
+          // The releases of the tag as {id, draft, body}, oldest first. Every page is read: one page
+          // holds at most 100 releases, and the list is newest first.
+          const releases = async () => (await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 }))
+            .filter((r) => r.tag_name === tag)
+            .map(({ id, draft, body }) => ({ id, draft, body: body ?? '' }))
+            .sort((a, b) => a.id - b.id);
 
-        case "$MODE" in
-          open)
-            [[ "$PRERELEASE" == true || "$PRERELEASE" == false ]] \
-              || fail "The prerelease input must be true or false."
-            all="$(releases)" || fail "Couldn't list the releases of $REPOSITORY."
-            if [[ "$(jq '[.[] | select(.draft | not)] | length' <<< "$all")" -gt 0 ]]; then
-              fail "$TAG already has a published release, which is immutable. Release a new version instead."
-            fi
-            id="$(jq -r '[.[] | select(.draft)][0].id // empty' <<< "$all")"
-            if [[ -z "$id" ]]; then
-              id="$(jq -n --arg tag "$TAG" --argjson prerelease "$PRERELEASE" \
-                '{tag_name: $tag, name: $tag, draft: true, prerelease: $prerelease,
-                  generate_release_notes: true}' \
-                | gh api --method POST "repos/$REPOSITORY/releases" --input - --jq .id)" \
-                || fail "Couldn't create the draft of $TAG."
-              echo "::notice::Created the draft of $TAG, with generated notes."
-            else
-              body="$(jq -r --argjson id "$id" '.[] | select(.id == $id) | .body' <<< "$all")"
-              request="$(jq -n --argjson prerelease "$PRERELEASE" '{prerelease: $prerelease}')"
-              if [[ -z "${body//[[:space:]]/}" ]]; then
-                notes="$(jq -n --arg tag "$TAG" '{tag_name: $tag}' \
-                  | gh api --method POST "repos/$REPOSITORY/releases/generate-notes" --input - --jq .body)" \
-                  || fail "Couldn't generate the notes of $TAG."
-                request="$(jq -c --arg body "$notes" '. + {body: $body}' <<< "$request")"
-                echo "::notice::Found the draft of $TAG without notes, and gave it the generated ones."
-              else
-                echo "::notice::Found the draft of $TAG, and kept its notes."
-              fi
-              gh api --method PATCH "repos/$REPOSITORY/releases/$id" --input - <<< "$request" > /dev/null \
-                || fail "Couldn't update the draft of $TAG."
-            fi
-            echo "release-id=$id" >> "$GITHUB_OUTPUT"
-            ;;
-          finish)
-            [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "The release-id input must be a release's id."
-            all="$(releases)" || fail "Couldn't list the releases of $REPOSITORY."
-            jq -e --argjson id "$RELEASE_ID" 'any(.[]; .id == $id and .draft)' <<< "$all" > /dev/null \
-              || fail "The draft $RELEASE_ID of $TAG no longer exists, or was published during the run."
-            others="$(jq -c --argjson id "$RELEASE_ID" '[.[] | select(.draft and .id != $id)]' <<< "$all")"
-            if [[ "$(jq length <<< "$others")" -eq 0 ]]; then
-              echo "::notice::$TAG has no other draft."
-              exit 0
-            fi
-            body="$(jq -r --argjson id "$RELEASE_ID" '.[] | select(.id == $id) | .body' <<< "$all")"
-            merged=""
-            while IFS= read -r other; do
-              text="$(jq -r .body <<< "$other")"
-              [[ -z "${text//[[:space:]]/}" ]] && continue
-              [[ "$body" == *"$text"* || "$merged" == *"$text"* ]] && continue
-              merged+="$text"$'\n\n'
-            done < <(jq -c '.[]' <<< "$others")
-            if [[ -n "$merged" ]]; then
-              jq -n --arg body "$merged$body" '{body: $body}' \
-                | gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" --input - > /dev/null \
-                || fail "Couldn't merge the notes into the draft of $TAG."
-            fi
-            while IFS= read -r id; do
-              gh api --method DELETE "repos/$REPOSITORY/releases/$id" > /dev/null \
-                || fail "Couldn't delete the draft $id of $TAG."
-            done < <(jq -r '.[].id' <<< "$others")
-            echo "::notice::Merged $(jq length <<< "$others") other draft(s) of $TAG into this one, and deleted them."
-            ;;
-          *)
-            fail "The mode input must be open or finish."
-            ;;
-        esac
+          if (mode === 'open') {
+            if (prerelease !== 'true' && prerelease !== 'false') return fail('The prerelease input must be true or false.');
+            let all;
+            try {
+              all = await releases();
+            } catch {
+              return fail(`Couldn't list the releases of ${owner}/${repo}.`);
+            }
+            if (all.some((r) => !r.draft)) {
+              return fail(`${tag} already has a published release, which is immutable. Release a new version instead.`);
+            }
+            const found = all.find((r) => r.draft);
+            let id;
+            if (!found) {
+              try {
+                ({ data: { id } } = await github.rest.repos.createRelease({
+                  owner, repo, tag_name: tag, name: tag, draft: true, prerelease: prerelease === 'true',
+                  generate_release_notes: true,
+                }));
+              } catch {
+                return fail(`Couldn't create the draft of ${tag}.`);
+              }
+              core.notice(`Created the draft of ${tag}, with generated notes.`);
+            } else {
+              id = found.id;
+              const request = { prerelease: prerelease === 'true' };
+              if (!found.body.trim()) {
+                try {
+                  ({ data: { body: request.body } } = await github.rest.repos.generateReleaseNotes({ owner, repo, tag_name: tag }));
+                } catch {
+                  return fail(`Couldn't generate the notes of ${tag}.`);
+                }
+                core.notice(`Found the draft of ${tag} without notes, and gave it the generated ones.`);
+              } else {
+                core.notice(`Found the draft of ${tag}, and kept its notes.`);
+              }
+              try {
+                await github.rest.repos.updateRelease({ owner, repo, release_id: id, ...request });
+              } catch {
+                return fail(`Couldn't update the draft of ${tag}.`);
+              }
+            }
+            core.setOutput('release-id', String(id));
+          } else if (mode === 'finish') {
+            if (!/^[0-9]+$/.test(releaseId)) return fail("The release-id input must be a release's id.");
+            const draftId = Number(releaseId);
+            let all;
+            try {
+              all = await releases();
+            } catch {
+              return fail(`Couldn't list the releases of ${owner}/${repo}.`);
+            }
+            const draft = all.find((r) => r.id === draftId && r.draft);
+            if (!draft) return fail(`The draft ${releaseId} of ${tag} no longer exists, or was published during the run.`);
+            const others = all.filter((r) => r.draft && r.id !== draftId);
+            if (others.length === 0) {
+              core.notice(`${tag} has no other draft.`);
+              return;
+            }
+            let merged = '';
+            for (const { body: text } of others) {
+              if (!text.trim() || draft.body.includes(text) || merged.includes(text)) continue;
+              merged += `${text}\n\n`;
+            }
+            if (merged) {
+              try {
+                await github.rest.repos.updateRelease({ owner, repo, release_id: draftId, body: merged + draft.body });
+              } catch {
+                return fail(`Couldn't merge the notes into the draft of ${tag}.`);
+              }
+            }
+            for (const { id } of others) {
+              try {
+                await github.rest.repos.deleteRelease({ owner, repo, release_id: id });
+              } catch {
+                return fail(`Couldn't delete the draft ${id} of ${tag}.`);
+              }
+            }
+            core.notice(`Merged ${others.length} other draft(s) of ${tag} into this one, and deleted them.`);
+          } else {
+            fail('The mode input must be open or finish.');
+          }

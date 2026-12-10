@@ -67,27 +67,33 @@ jobs:
       pull-requests: read # Read the pull request's reviews and review comments
     steps:
       - name: Collect Thread
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
-        run: |
-          dir="$RUNNER_TEMP/thread"
-          mkdir -p "$dir"
-          # The issues endpoint serves pull requests too, and says which it is.
-          gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER" > "$RUNNER_TEMP/issue.json"
-          jq -r '.title' "$RUNNER_TEMP/issue.json" > "$dir/title.txt"
-          jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$dir/body.txt"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" \
-            --jq '.[] | .body // "" | . + "\n"' > "$dir/comments.txt"
-          if [[ $(jq 'has("pull_request")' "$RUNNER_TEMP/issue.json") == true ]]; then
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" \
-              --jq '.[] | .body // "" | select(. != "") | . + "\n"' > "$dir/reviews.txt"
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/comments" \
-              --jq '.[] | .body // "" | . + "\n"' > "$dir/review-comments.txt"
-          else
-            : > "$dir/reviews.txt"
-            : > "$dir/review-comments.txt"
-          fi
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const dir = path.join(process.env.RUNNER_TEMP, 'thread');
+            fs.mkdirSync(dir, { recursive: true });
+            const number = (context.payload.issue ?? context.payload.pull_request).number;
+            const write = (name, items) => fs.writeFileSync(path.join(dir, name), items.map((body) => `${body}\n`).join(''));
+            // The issues endpoint serves pull requests too, and says which it is.
+            const { data: issue } = await github.rest.issues.get({ ...context.repo, issue_number: number });
+            write('title.txt', [issue.title]);
+            write('body.txt', [issue.body ?? '']);
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: number, per_page: 100,
+            });
+            write('comments.txt', comments.map((c) => `${c.body ?? ''}\n`));
+            if (issue.pull_request) {
+              const params = { ...context.repo, pull_number: number, per_page: 100 };
+              const reviews = await github.paginate(github.rest.pulls.listReviews, params);
+              write('reviews.txt', reviews.filter((r) => r.body).map((r) => `${r.body}\n`));
+              const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, params);
+              write('review-comments.txt', reviewComments.map((c) => `${c.body ?? ''}\n`));
+            } else {
+              write('reviews.txt', []);
+              write('review-comments.txt', []);
+            }
       - name: Upload Thread
         uses: actions/upload-artifact@v7.0.2
         with:
