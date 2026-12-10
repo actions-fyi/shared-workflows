@@ -249,7 +249,9 @@ jobs:
             }
       # Every signature against the release key's public half, whose fingerprint Sign Files checked.
       # A cleartext signature's text must also be the file, up to what a cleartext signature
-      # normalizes: whitespace at the end of each line, and the final line break.
+      # normalizes: whitespace at the end of each line, and line breaks at the end of the text.
+      # gpg writes a line break after the cleartext's last line, so a signature that OpenBao made
+      # over a file ending in a line break comes out with one more than the file.
       - name: Verify Signatures
         env:
           FORMAT: ${{ inputs.format }}
@@ -260,7 +262,10 @@ jobs:
           set -euo pipefail
           chmod 700 "$GNUPGHOME"
           gpg --batch --quiet --import "$GNUPGHOME/release.asc"
-          normalize() { awk '{ sub(/[ \t\r]+$/, ""); print }' "$1"; }
+          normalize() {
+            awk '{ sub(/[ \t\r]+$/, ""); line[NR] = $0 }
+              END { n = NR; while (n > 0 && line[n] == "") n--; for (i = 1; i <= n; i++) print line[i] }' "$1"
+          }
           signed="$RUNNER_TEMP/gpg-sign-signed"
           mapfile -d '' files < <(cd "$FILES" && find . -type f -print0 | sort -z)
           for file in "${files[@]}"; do
