@@ -112,7 +112,7 @@ jobs:
       RELEASE_KEY_FINGERPRINT: >-
         ${{ startsWith(github.ref, 'refs/tags/v')
         && '104cff17376ec4cdfc797e1a93c2981685216dbf'
-        || 'TODO-set-once-the-test-key-exists' }}
+        || 'ddec821171e81c41f2fbc81fc2df8d76429ff53c' }}
     outputs:
       signatures: ${{ steps.names.outputs.signatures }}
     steps:
