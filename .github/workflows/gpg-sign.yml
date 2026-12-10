@@ -17,6 +17,12 @@ on:
 
 permissions: {}
 
+# One run per tag. A tag can't be pushed twice under the ruleset; a re-run waits for the run
+# before it rather than cancelling it mid-signature.
+concurrency:
+  group: gpg-sign-test-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
     name: Prepare
