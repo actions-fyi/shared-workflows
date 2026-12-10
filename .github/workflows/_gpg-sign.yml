@@ -189,9 +189,19 @@ jobs:
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$OPENBAO_JWT_AUDIENCE" '$a | @uri')" \
             | jq -r .value)
           echo "::add-mask::$jwt"
-          token=$(bao POST "auth/$OPENBAO_AUTH_PATH/login" \
-            "$(jq -n --arg role "$OPENBAO_ROLE" --arg jwt "$jwt" '{role: $role, jwt: $jwt}')" \
-            | jq -r .auth.client_token)
+          # OpenBao's own error says which claim didn't match; Access answers with a page, which
+          # isn't printed.
+          if ! login=$(bao POST "auth/$OPENBAO_AUTH_PATH/login" \
+            "$(jq -n --arg role "$OPENBAO_ROLE" --arg jwt "$jwt" '{role: $role, jwt: $jwt}')"); then
+            jq -r '.errors[]? | "OpenBao: \(.)"' <<< "$login" 2>/dev/null || true
+            if (( ${#headers[@]} == 0 )); then
+              echo "::error::Logging in to OpenBao failed, and no Cloudflare Access service token was passed. Where Access guards OpenBao, pass the secrets CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET."
+            else
+              echo "::error::Logging in to OpenBao failed."
+            fi
+            exit 1
+          fi
+          token=$(jq -r .auth.client_token <<< "$login")
           echo "::add-mask::$token"
           trap 'bao POST auth/token/revoke-self >/dev/null || true' EXIT
 
