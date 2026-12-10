@@ -222,29 +222,38 @@ jobs:
     permissions:
       pull-requests: read # Read the title, body, commits and diff
     env:
-      GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ needs.resolve.outputs.number }}
     steps:
       - name: Collect Pull Request
-        run: |
-          dir="$RUNNER_TEMP/pull-request"
-          mkdir -p "$dir"
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
-          jq -r '.title' "$RUNNER_TEMP/pr.json" > "$dir/title.txt"
-          jq -r '.body // ""' "$RUNNER_TEMP/pr.json" > "$dir/body.txt"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits" > "$RUNNER_TEMP/commits.json"
-          # The full messages, which the guard screens; the subjects are their first lines.
-          jq -r '.[] | .commit.message | split("\n") | "- \(.[0])\n\(.[1:] | join("\n") | sub("^\n+"; ""))"' \
-            "$RUNNER_TEMP/commits.json" > "$dir/commits.txt"
-          jq -r '.[] | .commit.message | split("\n")[0]' "$RUNNER_TEMP/commits.json" > "$dir/commit-subjects.txt"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
-            --jq '.[] | "\(.filename) +\(.additions) -\(.deletions)"' > "$dir/files.txt"
-          # Very large diffs can't be fetched; the file list still describes them.
-          if gh api -H "Accept: application/vnd.github.diff" "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.diff"; then
-            head -c "$MAX_DIFF_BYTES" "$RUNNER_TEMP/pr.diff" > "$dir/pr.diff"
-          else
-            echo "(The diff is too large to fetch; use files.txt.)" > "$dir/pr.diff"
-          fi
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const dir = path.join(process.env.RUNNER_TEMP, 'pull-request');
+            fs.mkdirSync(dir, { recursive: true });
+            const params = { ...context.repo, pull_number: Number(process.env.PR_NUMBER) };
+            const { data: pr } = await github.rest.pulls.get(params);
+            fs.writeFileSync(path.join(dir, 'title.txt'), `${pr.title}\n`);
+            fs.writeFileSync(path.join(dir, 'body.txt'), `${pr.body ?? ''}\n`);
+            const commits = await github.paginate(github.rest.pulls.listCommits, { ...params, per_page: 100 });
+            // The full messages, which the guard screens; the subjects are their first lines.
+            fs.writeFileSync(path.join(dir, 'commits.txt'), commits.map((c) => {
+              const [subject, ...rest] = c.commit.message.split('\n');
+              return `- ${subject}\n${rest.join('\n').replace(/^\n+/, '')}\n`;
+            }).join(''));
+            fs.writeFileSync(path.join(dir, 'commit-subjects.txt'), commits
+              .map((c) => `${c.commit.message.split('\n')[0]}\n`).join(''));
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...params, per_page: 100 });
+            fs.writeFileSync(path.join(dir, 'files.txt'), files
+              .map((f) => `${f.filename} +${f.additions} -${f.deletions}\n`).join(''));
+            // Very large diffs can't be fetched; the file list still describes them.
+            try {
+              const { data: diff } = await github.rest.pulls.get({ ...params, mediaType: { format: 'diff' } });
+              fs.writeFileSync(path.join(dir, 'pr.diff'), Buffer.from(diff).subarray(0, Number(process.env.MAX_DIFF_BYTES)));
+            } catch {
+              fs.writeFileSync(path.join(dir, 'pr.diff'), '(The diff is too large to fetch; use files.txt.)\n');
+            }
       - name: Upload Pull Request
         uses: actions/upload-artifact@v7.0.2
         with:
@@ -298,29 +307,28 @@ jobs:
     steps:
       - name: List Labels
         id: labels
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          labels=$(gh label list --repo "$GITHUB_REPOSITORY" --limit 200 --json name,description)
-          if [[ $(jq length <<< "$labels") == 0 ]]; then
-            echo "::warning::$GITHUB_REPOSITORY has no labels to choose from"
-          fi
-          {
-            echo "labels=$(jq -c . <<< "$labels")"
-            echo "schema=$(jq -c '{
-              type: "object",
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const labels = (await github.paginate(github.rest.issues.listLabelsForRepo, { ...context.repo, per_page: 100 }))
+              .map(({ name, description }) => ({ name, description: description ?? '' }));
+            if (labels.length === 0) {
+              core.warning(`${process.env.GITHUB_REPOSITORY} has no labels to choose from`);
+            }
+            core.setOutput('labels', JSON.stringify(labels));
+            core.setOutput('schema', JSON.stringify({
+              type: 'object',
               properties: {
                 labels: {
-                  type: "array",
+                  type: 'array',
                   maxItems: 3,
                   uniqueItems: true,
-                  items: {type: "string", enum: map(.name)}
-                }
+                  items: { type: 'string', enum: labels.map((label) => label.name) },
+                },
               },
-              required: ["labels"],
-              additionalProperties: false
-            }' <<< "$labels")"
-          } >> "$GITHUB_OUTPUT"
+              required: ['labels'],
+              additionalProperties: false,
+            }));
       # The snapshot the guard screened, not the pull request as it is now.
       - name: Download Pull Request
         if: steps.labels.outputs.labels != '[]'
@@ -527,15 +535,18 @@ jobs:
     steps:
       - name: Apply Title
         id: apply
+        uses: actions/github-script@v9.0.0
         env:
-          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve.outputs.number }}
           TITLE: ${{ needs.rewrite.outputs.title }}
-        run: |
-          old=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.title')
-          gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" -f title="$TITLE" --silent
-          echo "::notice::Rewrote the title from \"$old\" to \"$TITLE\""
-          echo "applied=true" >> "$GITHUB_OUTPUT"
+        with:
+          script: |
+            const params = { ...context.repo, pull_number: Number(process.env.PR_NUMBER) };
+            const title = process.env.TITLE;
+            const { data: pr } = await github.rest.pulls.get(params);
+            await github.rest.pulls.update({ ...params, title });
+            core.notice(`Rewrote the title from "${pr.title}" to "${title}"`);
+            core.setOutput('applied', 'true');
 
   # The token's title edit starts no new run of the check, so its failed runs are re-run. A
   # repository may have no such check, so finding none to re-run is fine.

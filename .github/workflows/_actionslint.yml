@@ -40,31 +40,35 @@ jobs:
       # lists at most 300 files, and a larger or unlistable change is linted rather than guessed.
       - name: Find Changed Workflows
         id: changes
-        shell: bash
+        uses: actions/github-script@v9.0.0
         env:
-          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
-        run: |
-          lint() {
-            echo "::notice::$1"
-            echo "lint=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          compare="$RUNNER_TEMP/compare.json"
-          gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA" > "$compare" \
-            || lint "The changed files couldn't be listed, so the workflows are linted."
-          (( $(jq '.files // [] | length' "$compare") < 300 )) \
-            || lint "Too many changed files to list, so the workflows are linted."
-          while IFS= read -r path; do
-            case "$path" in
-              .github/workflows/* | .github/actionlint.yaml | .github/actionlint.yml \
-                | action.yml | action.yaml | */action.yml | */action.yaml)
-                lint "$path changed, so the workflows are linted."
-                ;;
-            esac
-          done < <(jq -r '.files // [] | .[] | .filename, (.previous_filename // empty)' "$compare")
-          echo "::notice::No workflow, action or actionlint configuration changed. Nothing to lint."
+        with:
+          script: |
+            const lint = (reason) => {
+              core.notice(reason);
+              core.setOutput('lint', 'true');
+            };
+            let files;
+            try {
+              ({ data: { files = [] } } = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo, basehead: `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`,
+              }));
+            } catch {
+              return lint("The changed files couldn't be listed, so the workflows are linted.");
+            }
+            if (files.length >= 300) return lint('Too many changed files to list, so the workflows are linted.');
+            for (const file of files) {
+              for (const path of [file.filename, file.previous_filename]) {
+                if (path?.startsWith('.github/workflows/')
+                  || /^\.github\/actionlint\.ya?ml$/.test(path ?? '')
+                  || /(^|\/)action\.ya?ml$/.test(path ?? '')) {
+                  return lint(`${path} changed, so the workflows are linted.`);
+                }
+              }
+            }
+            core.notice('No workflow, action or actionlint configuration changed. Nothing to lint.');
 
   actions:
     name: GitHub Actions

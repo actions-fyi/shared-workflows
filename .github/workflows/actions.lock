@@ -6,10 +6,12 @@ workflows:
     '.github/workflows/_actions-lock.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
+        - 'actions/github-script@v9.0.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'octo-sts/action@v1.1.1'
     '.github/workflows/_actionslint.yml':
         - 'actions/checkout@v7.0.1'
+        - 'actions/github-script@v9.0.0'
         - 'kjanat/actionlint@v1.17.1'
     '.github/workflows/_api-level.yml':
         - 'actions/download-artifact@v8.0.2'
@@ -23,6 +25,7 @@ workflows:
         - 'anthropics/claude-code-action@v1.0.296'
     '.github/workflows/_claude.yml':
         - 'actions/checkout@v7.0.1'
+        - 'actions/github-script@v9.0.0'
         - 'actions/upload-artifact@v7.0.2'
         - 'anthropics/claude-code-action@v1.0.296'
     '.github/workflows/_cloudflare.yml':
@@ -38,6 +41,7 @@ workflows:
         - 'octo-sts/action@v1.1.1'
     '.github/workflows/_coverage.yml':
         - 'actions/download-artifact@v8.0.2'
+        - 'actions/github-script@v9.0.0'
     '.github/workflows/_distribute.yml':
         - 'actions/setup-go@v7.1.0'
     '.github/workflows/_explain.yml':
@@ -54,6 +58,7 @@ workflows:
     '.github/workflows/_go-release.yml':
         - 'actions/attest@v4.2.2'
         - 'actions/checkout@v7.0.1'
+        - 'actions/github-script@v9.0.0'
         - 'actions/setup-go@v7.1.0'
         - 'octo-sts/action@v1.1.1'
     '.github/workflows/_go.yml':
