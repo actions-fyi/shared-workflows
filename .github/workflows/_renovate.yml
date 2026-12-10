@@ -57,7 +57,7 @@ jobs:
           | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
       - name: Validate Config
         if: steps.files.outputs.files != ''
-        uses: suzuki-shunsuke/github-action-renovate-config-validator@v2.4.1
+        uses: suzuki-shunsuke/github-action-renovate-config-validator@v2.5.0
         with:
           strict: true
           config_file_path: ${{ join(fromJSON(steps.files.outputs.files), ' ') }}
