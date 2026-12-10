@@ -154,13 +154,93 @@ jobs:
         with:
           name: ${{ inputs.artifact }}
           path: ${{ steps.dirs.outputs.files }}
-      # Logs in with the job's OIDC token, signs each file, verifies each signature, and revokes
-      # the OpenBao token, all in one step, so the token never leaves this shell: not an output,
-      # not the environment, not a file. It's masked in case anything prints it.
+      # Logs in with the job's OIDC token, reads the release key's public half, signs each file and
+      # revokes the OpenBao token, all in one step, so the token never leaves this script: not an
+      # output, not the environment, not a file. It's masked in case anything prints it. The public
+      # key is written for Verify Signatures once its fingerprint is the pinned one.
       - name: Sign Files
+        uses: actions/github-script@v9.0.0
         env:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          FORMAT: ${{ inputs.format }}
+          FILES: ${{ steps.dirs.outputs.files }}
+          SIGNATURES: ${{ steps.dirs.outputs.signatures }}
+          PUBLIC_KEY: ${{ steps.dirs.outputs.gnupg }}/release.asc
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const env = process.env;
+            const access = env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET
+              ? { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET }
+              : {};
+            let token = '';
+            const bao = async (method, route, body) => {
+              const response = await fetch(`${env.OPENBAO_ADDRESS}/v1/${route}`, {
+                method,
+                headers: { ...access, ...(token && { 'X-Vault-Token': token }), 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body),
+              });
+              const text = await response.text();
+              // OpenBao's own errors say what failed; Access answers with a page, which isn't printed.
+              let data = {};
+              try { data = text ? JSON.parse(text) : {}; } catch {}
+              if (!response.ok) {
+                for (const error of data.errors ?? []) core.info(`OpenBao: ${error}`);
+                throw Object.assign(new Error(`${method} ${route} failed with HTTP ${response.status}.`), { status: response.status });
+              }
+              return data;
+            };
+
+            const files = fs.readdirSync(env.FILES, { recursive: true, withFileTypes: true })
+              .filter((entry) => entry.isFile())
+              .map((entry) => path.relative(env.FILES, path.join(entry.parentPath, entry.name)))
+              .sort();
+            if (files.length === 0) {
+              core.setFailed('The artifact holds no files to sign.');
+              return;
+            }
+
+            const jwt = await core.getIDToken(env.OPENBAO_JWT_AUDIENCE);
+            try {
+              const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role: env.OPENBAO_ROLE, jwt });
+              token = login.auth.client_token;
+              core.setSecret(token);
+            } catch (error) {
+              core.setFailed(Object.keys(access).length === 0
+                ? 'Logging in to OpenBao failed, and no Cloudflare Access service token was passed. Where Access guards OpenBao, pass the secrets CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.'
+                : `Logging in to OpenBao failed: ${error.message}`);
+              return;
+            }
+
+            try {
+              const { data: key } = await bao('GET', `${env.OPENBAO_GPG_MOUNT}/keys/${env.RELEASE_KEY}`);
+              if (key.fingerprint !== env.RELEASE_KEY_FINGERPRINT) {
+                core.setFailed(`OpenBao's ${env.RELEASE_KEY} key has the fingerprint ${key.fingerprint}, not the pinned ${env.RELEASE_KEY_FINGERPRINT}.`);
+                return;
+              }
+              fs.writeFileSync(env.PUBLIC_KEY, key.public_key);
+
+              for (const file of files) {
+                const { data } = await bao('POST', `${env.OPENBAO_GPG_MOUNT}/sign/${env.RELEASE_KEY}`, {
+                  input: fs.readFileSync(path.join(env.FILES, file)).toString('base64'),
+                  format: env.FORMAT,
+                  algorithm: 'sha2-512',
+                });
+                const out = path.join(env.SIGNATURES, `${file}.asc`);
+                fs.mkdirSync(path.dirname(out), { recursive: true });
+                fs.writeFileSync(out, data.signature);
+                core.info(`Signed ${file}`);
+              }
+            } finally {
+              await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+            }
+      # Every signature against the release key's public half, whose fingerprint Sign Files checked.
+      # A cleartext signature's text must also be the file, up to what a cleartext signature
+      # normalizes: whitespace at the end of each line, and the final line break.
+      - name: Verify Signatures
+        env:
           FORMAT: ${{ inputs.format }}
           FILES: ${{ steps.dirs.outputs.files }}
           SIGNATURES: ${{ steps.dirs.outputs.signatures }}
@@ -168,72 +248,16 @@ jobs:
         run: |
           set -euo pipefail
           chmod 700 "$GNUPGHOME"
-          headers=()
-          if [[ -n "$CF_ACCESS_CLIENT_ID" && -n "$CF_ACCESS_CLIENT_SECRET" ]]; then
-            headers=(-H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET")
-          fi
-          bao() { # method path [json body]
-            local args=(-sS --fail-with-body --retry 3 -X "$1" "${headers[@]}"
-              -H 'Content-Type: application/json')
-            if [[ -n "${token:-}" ]]; then args+=(-H "X-Vault-Token: $token"); fi
-            if (( $# > 2 )); then args+=(--data-binary "$3"); fi
-            curl "${args[@]}" "$OPENBAO_ADDRESS/v1/$2"
-          }
-
+          gpg --batch --quiet --import "$GNUPGHOME/release.asc"
+          normalize() { awk '{ sub(/[ \t\r]+$/, ""); print }' "$1"; }
+          signed="$RUNNER_TEMP/gpg-sign-signed"
           mapfile -d '' files < <(cd "$FILES" && find . -type f -print0 | sort -z)
-          if (( ${#files[@]} == 0 )); then
-            echo "::error::The artifact holds no files to sign."
-            exit 1
-          fi
-
-          jwt=$(curl -sS --fail-with-body -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$OPENBAO_JWT_AUDIENCE" '$a | @uri')" \
-            | jq -r .value)
-          echo "::add-mask::$jwt"
-          # OpenBao's own error says which claim didn't match; Access answers with a page, which
-          # isn't printed.
-          if ! login=$(bao POST "auth/$OPENBAO_AUTH_PATH/login" \
-            "$(jq -n --arg role "$OPENBAO_ROLE" --arg jwt "$jwt" '{role: $role, jwt: $jwt}')"); then
-            jq -r '.errors[]? | "OpenBao: \(.)"' <<< "$login" 2>/dev/null || true
-            if (( ${#headers[@]} == 0 )); then
-              echo "::error::Logging in to OpenBao failed, and no Cloudflare Access service token was passed. Where Access guards OpenBao, pass the secrets CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET."
-            else
-              echo "::error::Logging in to OpenBao failed."
-            fi
-            exit 1
-          fi
-          token=$(jq -r .auth.client_token <<< "$login")
-          echo "::add-mask::$token"
-          trap 'bao POST auth/token/revoke-self >/dev/null || true' EXIT
-
-          # The public key, trusted only once its fingerprint is the pinned one.
-          key=$(bao GET "$OPENBAO_GPG_MOUNT/keys/$RELEASE_KEY")
-          fingerprint=$(jq -r .data.fingerprint <<< "$key")
-          if [[ "$fingerprint" != "$RELEASE_KEY_FINGERPRINT" ]]; then
-            echo "::error::OpenBao's $RELEASE_KEY key has the fingerprint $fingerprint, not the pinned $RELEASE_KEY_FINGERPRINT."
-            exit 1
-          fi
-          jq -r .data.public_key <<< "$key" | gpg --batch --quiet --import
-
           for file in "${files[@]}"; do
             file=${file#./}
             out="$SIGNATURES/$file.asc"
-            mkdir -p "$(dirname "$out")"
-            bao POST "$OPENBAO_GPG_MOUNT/sign/$RELEASE_KEY" \
-              "$(jq -n --rawfile input <(base64 -w0 "$FILES/$file") --arg format "$FORMAT" \
-                '{input: $input, format: $format, algorithm: "sha2-512"}')" \
-              | jq -j .data.signature > "$out"
+            rm -f "$signed"
             if [[ "$FORMAT" == clearsign ]]; then
-              # The text the signature covers must be the file, up to what a cleartext signature
-              # normalizes: whitespace at the end of each line, and the final line break.
-              signed="$RUNNER_TEMP/gpg-sign-signed"
-              status=$(gpg --batch --yes --status-fd 1 --output "$signed" --verify "$out" 2>/dev/null) || true
-              normalize() { awk '{ sub(/[ \t\r]+$/, ""); print }' "$1"; }
-              if ! cmp -s <(normalize "$signed") <(normalize "$FILES/$file"); then
-                echo "::error file=$file::The cleartext signature of $file signs other text than the file."
-                exit 1
-              fi
-              rm -f "$signed"
+              status=$(gpg --batch --status-fd 1 --output "$signed" --verify "$out" 2>/dev/null) || true
             else
               status=$(gpg --batch --status-fd 1 --verify "$out" "$FILES/$file" 2>/dev/null) || true
             fi
@@ -242,7 +266,11 @@ jobs:
               echo "::error file=$file::The signature of $file doesn't verify against the release key."
               exit 1
             fi
-            echo "Signed $file"
+            if [[ "$FORMAT" == clearsign ]] && ! cmp -s <(normalize "$signed") <(normalize "$FILES/$file"); then
+              echo "::error file=$file::The cleartext signature of $file signs other text than the file."
+              exit 1
+            fi
+            echo "Verified $file"
           done
       - name: Upload Signatures
         uses: actions/upload-artifact@v7.0.2
