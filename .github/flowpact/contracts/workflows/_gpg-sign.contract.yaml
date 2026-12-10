@@ -39,11 +39,13 @@ consumers:
       - artifact
       - format
       - signatures
-    reads: []
+    reads:
+      - signatures
   - from: .github/workflows/gpg-sign.yml
     job: detached
     passes:
       - artifact
       - format
       - signatures
-    reads: []
+    reads:
+      - signatures
