@@ -493,8 +493,8 @@ remotes:
       - impact-ok
       - version-changes
       - version-verdict
-  github/codeql-action/analyze@v4.39.5:
-    sha: 915412ff23e8b7659517e607487dbeae018f2934
+  github/codeql-action/analyze@v4.39.6:
+    sha: 819595899d1cfe1cc8699600736abce75d59edb3
     kind: action
     using: node24
     inputs:
@@ -530,8 +530,8 @@ remotes:
       - db-locations
       - sarif-output
       - sarif-id
-  github/codeql-action/init@v4.39.5:
-    sha: 915412ff23e8b7659517e607487dbeae018f2934
+  github/codeql-action/init@v4.39.6:
+    sha: 819595899d1cfe1cc8699600736abce75d59edb3
     kind: action
     using: node24
     inputs:
@@ -570,8 +570,8 @@ remotes:
     outputs:
       - codeql-path
       - codeql-version
-  github/codeql-action/upload-sarif@v4.39.5:
-    sha: 915412ff23e8b7659517e607487dbeae018f2934
+  github/codeql-action/upload-sarif@v4.39.6:
+    sha: 819595899d1cfe1cc8699600736abce75d59edb3
     kind: action
     using: node24
     inputs:
