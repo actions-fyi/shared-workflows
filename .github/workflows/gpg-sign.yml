@@ -1,0 +1,77 @@
+name: GPG Sign Test
+# Tests _gpg-sign.yml, and with it OpenBao's release-signing role, at every release of this
+# repository. Only a release can test it: the role accepts the file at refs/tags/v* only, so a pull
+# request's copy gets no token. A failure here means the release's _gpg-sign.yml can't sign, and
+# callers should stay on the release before it.
+#
+# It calls the sibling with `$/`, so the OIDC token names this tag's _gpg-sign.yml, exactly as a
+# caller pinned to this release would get. It signs a short text naming the tag and commit, once
+# detached and once clearsigned; _gpg-sign.yml verifies each signature against the pinned key
+# before uploading it, so a passing run is the test.
+#
+# This repository needs a release environment limited to v* tags, as every signing repository
+# does.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+# One run per tag. A tag can't be pushed twice under the ruleset; a re-run waits for the run
+# before it rather than cancelling it mid-signature.
+concurrency:
+  group: gpg-sign-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+    steps:
+      - name: Write Test File
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          mkdir sign-test
+          printf 'GPG sign test of actions-fyi/shared-workflows %s at %s\n' "$TAG" "$SHA" > sign-test/test.txt
+      - name: Upload Test File
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: gpg-sign-test
+          path: sign-test
+          if-no-files-found: error
+
+  detached:
+    name: Detached
+    needs: prepare
+    # What the sign job of _gpg-sign.yml declares; a called job can't get more.
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Request the OIDC token that OpenBao's release-signing role checks
+    uses: $/.github/workflows/_gpg-sign.yml
+    with:
+      artifact: gpg-sign-test
+      format: ascii-armor
+      signatures: gpg-sign-test-detached
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+
+  clearsigned:
+    name: Clearsigned
+    needs: prepare
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Request the OIDC token that OpenBao's release-signing role checks
+    uses: $/.github/workflows/_gpg-sign.yml
+    with:
+      artifact: gpg-sign-test
+      format: clearsign
+      signatures: gpg-sign-test-clearsigned
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
