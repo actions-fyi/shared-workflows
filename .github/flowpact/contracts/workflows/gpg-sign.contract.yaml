@@ -6,7 +6,8 @@ kind: workflow
 path: .github/workflows/gpg-sign.yml
 name: GPG Sign Test
 triggers:
-  - push
+  - merge_group
+  - pull_request
 interface:
   inputs: {}
   outputs: {}

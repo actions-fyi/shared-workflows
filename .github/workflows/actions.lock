@@ -138,6 +138,7 @@ workflows:
     '.github/workflows/flowpact.yml': []
     '.github/workflows/go.yml': []
     '.github/workflows/gpg-sign.yml':
+        - 'actions/github-script@v9.0.0'
         - 'actions/upload-artifact@v7.0.2'
     '.github/workflows/label-sync.yml': []
     '.github/workflows/metadata.yml': []
