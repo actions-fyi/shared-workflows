@@ -31,11 +31,22 @@ name: Release
 #   registry, and attaches a text file with the image's reference and digest, which
 #   _distribute.yml tags once the release is published. Nothing can pull the image by a version
 #   before then.
+# - Checksums, Sign and Signature, when the custom property go-release-sign is true, after the
+#   binaries and the image: Checksums downloads the draft's assets, writes their SHA-256 sums in
+#   sha256sum's format as <repository>_<version>_SHA256SUMS, and attaches that file; Sign calls
+#   _gpg-sign.yml, the sibling at this workflow's own tag, which signs it with the org's release
+#   key in OpenBao; Signature attaches the detached, armored signature as
+#   <repository>_<version>_SHA256SUMS.asc. Both files are attested here, so _distribute.yml
+#   verifies them like every other asset. Users verify a download with gpg --verify on the sums,
+#   then sha256sum --check --ignore-missing.
 # - Finish merges the notes of other drafts of the tag into the run's draft, and deletes them.
 #
 # What a job builds, it also attests and uploads: no release asset is handed between jobs as a
 # workflow artifact, so every attestation names the job that built its subject. A re-run of a
-# failed job builds again and replaces the assets its first attempt uploaded.
+# failed job builds again and replaces the assets its first attempt uploaded. The one exception is
+# the signature: OpenBao makes it in _gpg-sign.yml's job, which verifies it against the pinned
+# release key before handing it back as an artifact, and Signature attests and attaches it. The
+# signature proves itself with gpg; the attestation is what lets _distribute.yml accept it.
 #
 # Builds are reproducible from the tag: -trimpath, CGO_ENABLED=0, and SOURCE_DATE_EPOCH from the
 # commit's time, which also dates the archives' entries. -ldflags stamp main.version with the tag
@@ -53,6 +64,9 @@ name: Release
 #     platforms, and, of those, the linux ones are the image's. Without any, no binaries are built,
 #     and the image is built for linux/amd64 and linux/arm64.
 #   - go-release-image, true or false: whether to build the image.
+#   - go-release-sign, true or false: whether to sign the release's checksums. The repository
+#     needs a release environment that admits only v* tags, which OpenBao's release-signing role
+#     requires; see _gpg-sign.yml.
 # - Repository variables, for free-form values, which the template passes in:
 #   - GO_RELEASE_COMMANDS, the commands input: the packages to ship as binaries, as directories of
 #     the root module such as ./cmd/app, separated by spaces. Without it, every package main of
@@ -65,6 +79,9 @@ name: Release
 #   in: the image job logs in with them, so ko pulls a base image from Docker Hub within the
 #   account's rate limit rather than the runner address's. Without either, it pulls anonymously.
 #   Nothing here writes to Docker Hub.
+# - The org's secrets CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET, the Cloudflare Access
+#   service token in front of OpenBao, which the template passes in: only Sign sends them, to
+#   OpenBao. Without them, signing fails wherever Access guards OpenBao.
 #
 # Names:
 # - A binary is named after its package, as go build names it: the last element of the import
@@ -81,6 +98,8 @@ name: Release
 #   defaultBaseImage or baseImageOverrides. OpenBao, which loads plugins from such images,
 #   takes the binary's path from the entrypoint, so binary_name needs no setting there.
 # - The image's reference is attached as <binary>_<version>_image.txt.
+# - The checksums are attached as <repository>_<version>_SHA256SUMS, and their signature as
+#   <repository>_<version>_SHA256SUMS.asc, after the repository's name.
 #
 # Tokens:
 # - The draft is created and written with a token from Octo STS, identity go-release of the org's
@@ -93,6 +112,8 @@ name: Release
 # - The OIDC token signs the attestations with Sigstore, keyless, and exchanges for the Octo STS
 #   token.
 # - DOCKERHUB_TOKEN, read-only, logs in to Docker Hub for ko's base image.
+# - Sign's OIDC token logs in to OpenBao, whose release-signing role accepts only _gpg-sign.yml at
+#   a v* tag of this repository, in the caller's release environment, on a v* tag.
 # The jobs run the repository's code at the tag, which only release managers can push: a tag
 # ruleset on v* must restrict who creates them, and forbid updating and deleting them.
 #
@@ -131,6 +152,15 @@ on:
         description: >-
           A read-only Docker Hub access token, for ko's base image. Empty to pull anonymously.
         required: false
+      CF_ACCESS_CLIENT_ID:
+        description: >-
+          The client ID of the Cloudflare Access service token in front of OpenBao, for signing.
+        required: false
+      CF_ACCESS_CLIENT_SECRET:
+        description: >-
+          The client secret of the Cloudflare Access service token in front of OpenBao, for
+          signing.
+        required: false
 
 permissions: {}
 
@@ -165,6 +195,7 @@ jobs:
       epoch: ${{ steps.tag.outputs.epoch }}
       binaries: ${{ steps.commands.outputs.binaries }}
       image: ${{ steps.properties.outputs.image }}
+      sign: ${{ steps.properties.outputs.sign }}
       image-platforms: ${{ steps.properties.outputs.image-platforms }}
       release-id: ${{ steps.draft.outputs.release-id }}
     steps:
@@ -247,12 +278,15 @@ jobs:
           if [[ "$image" == true && -z "$image_platforms" ]]; then
             image_platforms=linux/amd64,linux/arm64
           fi
+          sign="$(jq -r '(.["go-release-sign"] // false) | tostring' <<< "$PROPERTIES")"
+          [[ "$sign" == true ]] || sign=false
           {
             echo "platforms=$platforms"
             echo "image=$image"
             echo "image-platforms=$image_platforms"
+            echo "sign=$sign"
           } >> "$GITHUB_OUTPUT"
-          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}."
+          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}. Sign: $sign."
       - name: Set up Go
         if: steps.properties.outputs.platforms != '[]'
         uses: actions/setup-go@v7.1.0
@@ -635,9 +669,167 @@ jobs:
           release-id: ${{ needs.tag.outputs.release-id }}
           token: ${{ steps.sts.outputs.token }}
 
+  checksums:
+    name: Checksums
+    needs: [tag, binaries, image]
+    # Once every asset is attached: the binaries and the image passed, or had nothing to build. A
+    # failed asset leaves the release unsigned, and the draft unfit to publish anyway.
+    if: >-
+      always() && needs.tag.result == 'success' && needs.tag.outputs.sign == 'true'
+      && (needs.binaries.result == 'success' || needs.binaries.result == 'skipped')
+      && (needs.image.result == 'success' || needs.image.result == 'skipped')
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Sign the attestation, and exchange for the Octo STS token that reads the draft and uploads
+      attestations: write # Store the attestation
+    outputs:
+      artifact: ${{ steps.sums.outputs.artifact }}
+      name: ${{ steps.sums.outputs.name }}
+    steps:
+      # A draft's assets can only be read with a token that can write the repository's releases.
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      # Every asset of the run's draft, except the checksums and the signature an earlier attempt
+      # attached, into a fresh, empty directory.
+      - name: Download Assets
+        id: assets
+        uses: actions/github-script@v9.0.0
+        env:
+          RELEASE_ID: ${{ needs.tag.outputs.release-id }}
+          NAME: ${{ github.event.repository.name }}_${{ needs.tag.outputs.version }}_SHA256SUMS
+        with:
+          github-token: ${{ steps.sts.outputs.token }}
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { RELEASE_ID, NAME, RUNNER_TEMP } = process.env;
+            const directory = fs.mkdtempSync(path.join(RUNNER_TEMP, 'go-release-assets-'));
+            const assets = (await github.paginate(github.rest.repos.listReleaseAssets, {
+              ...context.repo, release_id: Number(RELEASE_ID), per_page: 100,
+            })).filter((asset) => asset.name !== NAME && asset.name !== `${NAME}.asc`);
+            if (assets.length === 0) {
+              core.setFailed(`The draft ${RELEASE_ID} has no assets to sum.`);
+              return;
+            }
+            for (const asset of assets) {
+              // The attach action allows only these names; anything else wasn't attached here.
+              if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(asset.name)) {
+                core.setFailed(`The draft ${RELEASE_ID} has an asset named ${asset.name}, which the release jobs don't attach.`);
+                return;
+              }
+              const { data } = await github.rest.repos.getReleaseAsset({
+                ...context.repo, asset_id: asset.id, headers: { accept: 'application/octet-stream' },
+              });
+              fs.writeFileSync(path.join(directory, asset.name), Buffer.from(data));
+              core.info(`Downloaded ${asset.name}`);
+            }
+            core.setOutput('directory', directory);
+      # In sha256sum's format, sorted by name, so sha256sum --check reads it.
+      - name: Write Checksums
+        id: sums
+        env:
+          ASSETS: ${{ steps.assets.outputs.directory }}
+          NAME: ${{ github.event.repository.name }}_${{ needs.tag.outputs.version }}_SHA256SUMS
+          ARTIFACT: go-release-checksums-${{ github.run_attempt }}
+        run: |
+          output="$(mktemp -d "$RUNNER_TEMP/go-release-checksums.XXXXXXXX")"
+          (cd "$ASSETS" && find . -maxdepth 1 -type f -printf '%P\0' | LC_ALL=C sort -z \
+            | xargs -0 sha256sum --) > "$output/$NAME"
+          cat "$output/$NAME"
+          {
+            echo "file=$output/$NAME"
+            echo "directory=$output"
+            echo "name=$NAME"
+            echo "artifact=$ARTIFACT"
+          } >> "$GITHUB_OUTPUT"
+      - name: Attach Checksums
+        uses: $/.github/actions/attach
+        with:
+          path: ${{ steps.sums.outputs.file }}
+          release-id: ${{ needs.tag.outputs.release-id }}
+          token: ${{ steps.sts.outputs.token }}
+      # For Sign, which signs every file of the artifact: only the checksums. The name carries the
+      # run attempt, since an artifact's name can't be uploaded twice in a run.
+      - name: Upload Checksums
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.sums.outputs.artifact }}
+          path: ${{ steps.sums.outputs.directory }}
+          if-no-files-found: error
+
+  sign:
+    name: Sign
+    needs: checksums
+    # What the sign job of _gpg-sign.yml declares; a called job can't get more.
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Request the OIDC token that OpenBao's release-signing role checks
+    # The sibling at this workflow's own tag, so the OIDC token names _gpg-sign.yml at a v* tag of
+    # this repository, which OpenBao's release-signing role requires.
+    uses: $/.github/workflows/_gpg-sign.yml
+    with:
+      artifact: ${{ needs.checksums.outputs.artifact }}
+      format: ascii-armor
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+
+  signature:
+    name: Signature
+    needs: [tag, checksums, sign]
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Sign the attestation, and exchange for the Octo STS token that uploads
+      attestations: write # Store the attestation
+    steps:
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Signature
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.sign.outputs.signatures }}
+          path: ${{ runner.temp }}/go-release-signature
+      # _gpg-sign.yml verified the signature against the pinned release key before uploading it;
+      # this only checks that the artifact holds exactly that one file.
+      - name: Check Signature
+        id: signature
+        env:
+          DIRECTORY: ${{ runner.temp }}/go-release-signature
+          NAME: ${{ needs.checksums.outputs.name }}.asc
+        run: |
+          files="$(find "$DIRECTORY" -mindepth 1 -printf '%P\n')"
+          if [[ "$files" != "$NAME" || ! -f "$DIRECTORY/$NAME" || -L "$DIRECTORY/$NAME" ]]; then
+            echo "::error::The signatures artifact doesn't hold just $NAME."
+            exit 1
+          fi
+          echo "file=$DIRECTORY/$NAME" >> "$GITHUB_OUTPUT"
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      - name: Attach Signature
+        uses: $/.github/actions/attach
+        with:
+          path: ${{ steps.signature.outputs.file }}
+          release-id: ${{ needs.tag.outputs.release-id }}
+          token: ${{ steps.sts.outputs.token }}
+
   finish:
     name: Finish
-    needs: [tag, binaries, image]
+    needs: [tag, binaries, image, checksums, sign, signature]
     # After the attaching jobs, whether they passed, failed or were skipped: merging moves only text.
     if: always() && needs.tag.result == 'success'
     # A private or internal repository runs this on BuildPulse's runner, which has no egress
