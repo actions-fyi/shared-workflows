@@ -52,6 +52,10 @@ name: Test
 #   only where the module's code calls a vulnerable function, of a dependency or of the standard
 #   library of the job's Go, which is the Go the repository builds with: a vulnerable module the
 #   code requires or imports without calling the function is listed in the log, and doesn't fail.
+#   On a pull request it fails only where one of those calls is on a line the pull request changes,
+#   in a file of the module's own, or where the pull request changes the module's go.mod or go.sum:
+#   a vulnerable call the base branch already has is a warning there. Pushes, merge groups and
+#   every other event fail on any call.
 #   In a public repository it also writes the full results as SARIF, which the job hands on for
 #   _vulncheck-upload.yml to upload to code scanning from a run of its own; see there for the
 #   artifact's contract. A private or internal repository has code scanning only with GitHub Code
@@ -440,9 +444,12 @@ jobs:
         ${{ github.event_name == 'push'
         && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     steps:
+      # On a pull request the checkout is its merge commit, whose first parent is the base branch:
+      # vulncheck compares the two for the lines the pull request changes.
       - name: Checkout Repository
         uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
       # Caching is done by the steps below, which fall back to the default branch's caches; see
       # the top. setup-go's own cache only restores an exact match.
@@ -557,12 +564,17 @@ jobs:
       # the call stacks. In a public repository a second run writes SARIF, which exits with 0
       # whatever it finds. The paths of the module's own files in it are relative to the module, so
       # they are made relative to the repository's root, which code scanning resolves them
-      # against; those of the module cache and of Go's own sources are left as they are.
+      # against; those of the module cache and of Go's own sources are left as they are. On a pull
+      # request, a third run writes JSON, whose call stacks give the lines of the module's own files
+      # that lead to the vulnerable code; the check fails only where one of them is a line the merge
+      # commit adds or changes over its first parent, the base branch, or where it changes the
+      # module's go.mod or go.sum, which can bring in a vulnerable version without changing a call.
       - name: Run Checks
         if: env.MODE == 'go'
         env:
           CHECKS: ${{ inputs.checks }}
           DIRECTORY: ${{ matrix.directory }}
+          EVENT: ${{ github.event_name }}
           PUBLIC: ${{ !github.event.repository.private }}
         run: |
           read -r -a names <<< "${CHECKS//,/ }"
@@ -624,9 +636,45 @@ jobs:
                   ;;
                 vulncheck)
                   (cd "$module" && govulncheck ./...) || status=$?
+                  where="$shown"
+                  [[ "$where" == "." ]] && where="the repository's root"
+                  if (( status == 3 )) && [[ "$EVENT" == pull_request ]]; then
+                    lines="$shown"
+                    [[ "$lines" == "." ]] && lines=""
+                    # git diff --quiet exits with 1 for a difference, and with 128 when it can't compare.
+                    deps=0
+                    git diff --quiet --no-ext-diff HEAD^1 HEAD -- "$module/go.mod" "$module/go.sum" || deps=$?
+                    if (( deps == 1 )); then
+                      echo "This pull request changes go.mod or go.sum of the module in $where, so every call of vulnerable code fails the check."
+                    elif path="$(cd "$module" && go mod edit -json | jq -r '.Module.Path')" \
+                      && (cd "$module" && govulncheck -format json ./...) > "$RUNNER_TEMP/vulncheck.json" \
+                      && jq -r --arg path "$path" --arg prefix "${lines:+$lines/}" '
+                          select(.finding) | .finding.trace[]
+                          | select(.module == $path and .position.filename and .position.line)
+                          | "\($prefix)\(.position.filename):\(.position.line)"' \
+                        "$RUNNER_TEMP/vulncheck.json" | sort -u > "$RUNNER_TEMP/vulncheck-calls.txt" \
+                      && git -c core.quotePath=false diff --no-relative --no-color --no-ext-diff \
+                        --unified=0 --src-prefix=a/ --dst-prefix=b/ HEAD^1 HEAD -- "$module" \
+                        | awk '
+                            /^\+\+\+ / { file = substr($0, 7); next }
+                            /^@@ / {
+                              n = split(substr($3, 2), range, ",")
+                              count = n > 1 ? range[2] : 1
+                              for (i = 0; i < count; i++) print file ":" range[1] + i
+                            }' \
+                        | sort -u > "$RUNNER_TEMP/vulncheck-changed.txt"; then
+                      if calls="$(grep -Fxf "$RUNNER_TEMP/vulncheck-changed.txt" "$RUNNER_TEMP/vulncheck-calls.txt")"; then
+                        echo "These calls of vulnerable code are on lines this pull request changes:"
+                        echo "$calls"
+                      else
+                        status=0
+                        echo "::warning::The module in $where calls vulnerable code, but from no line this pull request changes, so the check passes here. Pushes and merge groups still fail on it. See govulncheck's output above."
+                      fi
+                    else
+                      echo "::warning::The lines this pull request changes couldn't be matched with govulncheck's calls in $shown, so every call fails the check."
+                    fi
+                  fi
                   if (( status == 3 )); then
-                    where="$shown"
-                    [[ "$where" == "." ]] && where="the repository's root"
                     echo "::error::The module in $where calls vulnerable code. See govulncheck's output above for the vulnerabilities, their fixed versions and the calls."
                   fi
                   if [[ "$PUBLIC" == true ]]; then
