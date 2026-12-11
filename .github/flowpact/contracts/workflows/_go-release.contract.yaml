@@ -25,9 +25,24 @@ interface:
       default: ''
       description: The package of the root module the image is built from, as a directory such as ./cmd/server, when the custom property go-release-image is true. Empty for the root package.
   secrets:
+    CF_ACCESS_CLIENT_ID:
+      required: false
+    CF_ACCESS_CLIENT_SECRET:
+      required: false
     DOCKERHUB_TOKEN:
       required: false
   outputs: {}
+calls:
+  - job: sign
+    uses: .github/workflows/_gpg-sign.yml
+    with:
+      artifact: ${{ needs.checksums.outputs.artifact }}
+      format: ascii-armor
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+    needs:
+      - checksums
 uses:
   - job: binaries
     step: '#6'
@@ -36,6 +51,13 @@ uses:
       path: ${{ steps.build.outputs.archive }}
       release-id: ${{ needs.tag.outputs.release-id }}
       sbom: ${{ steps.build.outputs.sbom }}
+      token: ${{ steps.sts.outputs.token }}
+  - job: checksums
+    step: '#4'
+    uses: .github/actions/attach
+    with:
+      path: ${{ steps.sums.outputs.file }}
+      release-id: ${{ needs.tag.outputs.release-id }}
       token: ${{ steps.sts.outputs.token }}
   - job: finish
     step: '#2'
@@ -49,6 +71,13 @@ uses:
     uses: .github/actions/attach
     with:
       path: ${{ steps.image.outputs.file }}
+      release-id: ${{ needs.tag.outputs.release-id }}
+      token: ${{ steps.sts.outputs.token }}
+  - job: signature
+    step: '#4'
+    uses: .github/actions/attach
+    with:
+      path: ${{ steps.signature.outputs.file }}
       release-id: ${{ needs.tag.outputs.release-id }}
       token: ${{ steps.sts.outputs.token }}
   - job: tag
