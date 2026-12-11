@@ -32,8 +32,24 @@ consumers:
       - token
     reads: []
   - from: .github/workflows/_go-release.yml
+    job: checksums
+    step: '#4'
+    passes:
+      - path
+      - release-id
+      - token
+    reads: []
+  - from: .github/workflows/_go-release.yml
     job: image
     step: '#11'
+    passes:
+      - path
+      - release-id
+      - token
+    reads: []
+  - from: .github/workflows/_go-release.yml
+    job: signature
+    step: '#4'
     passes:
       - path
       - release-id
