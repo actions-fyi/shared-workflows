@@ -144,7 +144,7 @@ env:
   COREPACK_VERSION: 0.37.0
   # The pnpm of a package that pins none in packageManager or devEngines.packageManager.
   # renovate: datasource=npm depName=pnpm
-  PNPM_VERSION: 12.28.0
+  PNPM_VERSION: 12.29.0
   # Compares the exported API of a published library; see API level at the top.
   # renovate: datasource=npm depName=semver-checks
   SEMVER_CHECKS_VERSION: 0.17.1
