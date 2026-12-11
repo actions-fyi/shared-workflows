@@ -53,8 +53,9 @@ name: Test
 #   library of the job's Go, which is the Go the repository builds with: a vulnerable module the
 #   code requires or imports without calling the function is listed in the log, and doesn't fail.
 #   On a pull request it fails only where one of those calls is on a line the pull request changes,
-#   in a file of the module's own: a vulnerable call the base branch already has is a warning
-#   there. Pushes, merge groups and every other event fail on any call.
+#   in a file of the module's own, or where the pull request changes the module's go.mod or go.sum:
+#   a vulnerable call the base branch already has is a warning there. Pushes, merge groups and
+#   every other event fail on any call.
 #   In a public repository it also writes the full results as SARIF, which the job hands on for
 #   _vulncheck-upload.yml to upload to code scanning from a run of its own; see there for the
 #   artifact's contract. A private or internal repository has code scanning only with GitHub Code
@@ -566,7 +567,8 @@ jobs:
       # against; those of the module cache and of Go's own sources are left as they are. On a pull
       # request, a third run writes JSON, whose call stacks give the lines of the module's own files
       # that lead to the vulnerable code; the check fails only where one of them is a line the merge
-      # commit adds or changes over its first parent, the base branch.
+      # commit adds or changes over its first parent, the base branch, or where it changes the
+      # module's go.mod or go.sum, which can bring in a vulnerable version without changing a call.
       - name: Run Checks
         if: env.MODE == 'go'
         env:
@@ -639,7 +641,12 @@ jobs:
                   if (( status == 3 )) && [[ "$EVENT" == pull_request ]]; then
                     lines="$shown"
                     [[ "$lines" == "." ]] && lines=""
-                    if path="$(cd "$module" && go mod edit -json | jq -r '.Module.Path')" \
+                    # git diff --quiet exits with 1 for a difference, and with 128 when it can't compare.
+                    deps=0
+                    git diff --quiet --no-ext-diff HEAD^1 HEAD -- "$module/go.mod" "$module/go.sum" || deps=$?
+                    if (( deps == 1 )); then
+                      echo "This pull request changes go.mod or go.sum of the module in $where, so every call of vulnerable code fails the check."
+                    elif path="$(cd "$module" && go mod edit -json | jq -r '.Module.Path')" \
                       && (cd "$module" && govulncheck -format json ./...) > "$RUNNER_TEMP/vulncheck.json" \
                       && jq -r --arg path "$path" --arg prefix "${lines:+$lines/}" '
                           select(.finding) | .finding.trace[]
