@@ -22,6 +22,14 @@ interface:
       description: A token that can write the repository's releases.
   outputs: {}
 consumers:
+  - from: .github/workflows/_deb.yml
+    job: deb
+    step: '#8'
+    passes:
+      - path
+      - release-id
+      - token
+    reads: []
   - from: .github/workflows/_go-release.yml
     job: binaries
     step: '#6'

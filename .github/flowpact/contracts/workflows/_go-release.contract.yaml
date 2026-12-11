@@ -33,6 +33,17 @@ interface:
       required: false
   outputs: {}
 calls:
+  - job: deb
+    uses: .github/workflows/_deb.yml
+    with:
+      build: go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME -X main.commit=$(git rev-parse HEAD)" -o "$BUILD_DIR/" ${{ needs.tag.outputs.commands }}
+      epoch: ${{ needs.tag.outputs.epoch }}
+      platforms: ${{ needs.tag.outputs.deb-platforms }}
+      release-id: ${{ needs.tag.outputs.release-id }}
+      setup: go
+      version: ${{ needs.tag.outputs.version }}
+    needs:
+      - tag
   - job: sign
     uses: .github/workflows/_gpg-sign.yml
     with:
