@@ -254,8 +254,8 @@ jobs:
           package="$(dpkg-deb --field "$deb" Package)"
           version="$(dpkg-deb --field "$deb" Version)"
           architecture="$(dpkg-deb --field "$deb" Architecture)"
-          [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] \
-            || fail "The package's name $package isn't a Debian package name."
+          [[ "$package" =~ ^[a-z0-9][a-z0-9.-]+$ ]] \
+            || fail "The package's name $package isn't lower case letters, digits and . -, which a Debian package name and an asset name both allow."
           [[ "$version" == "$DEB_VERSION" ]] \
             || fail "The package's version is $version, not $DEB_VERSION; take it from \${VERSION} in $CONFIG."
           [[ "$architecture" == "$ARCHITECTURE" ]] \

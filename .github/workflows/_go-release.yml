@@ -376,17 +376,10 @@ jobs:
             echo "::notice::The root module has no command to ship, so no binaries are built."
             exit 0
           fi
-          # For the .deb's build, which packs every command, for its own platforms.
-          echo "commands=$(printf '%s\n' "${selected[@]}" | sort | paste -sd ' ')" >> "$GITHUB_OUTPUT"
-          if [[ "$PLATFORMS" == '[]' ]]; then
-            echo "binaries=[]" >> "$GITHUB_OUTPUT"
-            echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built; the .deb packs ${selected[*]}."
-            exit 0
-          fi
-
           binaries='[]'
-          # A binary's name names its archives, so two commands of one name would upload the same
-          # assets and replace each other's.
+          # A binary's name names its archives, and the .deb's file, so two commands of one name
+          # would upload the same assets and replace each other's, or overwrite each other's file in
+          # the .deb's build. Without platforms, the matrix stays empty, and only the .deb builds.
           declare -A names
           for command in $(printf '%s\n' "${selected[@]}" | sort); do
             path="${paths[$command]}"
@@ -408,8 +401,14 @@ jobs:
                    archive: "\($binary)_\($version)_\($goos)_\($goarch)\($variant).\(if $goos == "windows" then "zip" else "tar.gz" end)"}]' \
               <<< "$binaries")"
           done
+          # For the .deb's build, which packs every command, for its own platforms.
+          echo "commands=$(printf '%s\n' "${selected[@]}" | sort | paste -sd ' ')" >> "$GITHUB_OUTPUT"
           echo "binaries=$binaries" >> "$GITHUB_OUTPUT"
-          echo "::notice::Building $(jq length <<< "$binaries") archive(s) of ${#selected[@]} command(s): ${selected[*]}."
+          if [[ "$PLATFORMS" == '[]' ]]; then
+            echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built; the .deb packs ${selected[*]}."
+          else
+            echo "::notice::Building $(jq length <<< "$binaries") archive(s) of ${#selected[@]} command(s): ${selected[*]}."
+          fi
       - name: Get Release Token
         id: sts
         uses: octo-sts/action@v1.1.1
