@@ -31,8 +31,12 @@ name: Release
 #   registry, and attaches a text file with the image's reference and digest, which
 #   _distribute.yml tags once the release is published. Nothing can pull the image by a version
 #   before then.
+# - Deb, when the custom property go-release-deb is true: calls _deb.yml, the sibling at this
+#   workflow's own tag, which builds the commands for each linux platform, packs them into a .deb
+#   with nfpm as the repository's packaging/nfpm.yaml says, and attaches it. _deb.yml attests the
+#   .deb itself, since it builds it, so _distribute.yml verifies a .deb against _deb.yml.
 # - Checksums, Sign and Signature, when the custom property go-release-sign is true, after the
-#   binaries and the image: Checksums downloads the draft's assets, writes their SHA-256 sums in
+#   binaries, the image and the packages: Checksums downloads the draft's assets, writes their SHA-256 sums in
 #   sha256sum's format as <repository>_<version>_SHA256SUMS, and attaches that file; Sign calls
 #   _gpg-sign.yml, the sibling at this workflow's own tag, which signs it with the org's release
 #   key in OpenBao; Signature attaches the detached, armored signature as
@@ -64,6 +68,9 @@ name: Release
 #     platforms, and, of those, the linux ones are the image's. Without any, no binaries are built,
 #     and the image is built for linux/amd64 and linux/arm64.
 #   - go-release-image, true or false: whether to build the image.
+#   - go-release-deb, true or false: whether to package the commands as a .deb for each linux
+#     platform of go-release-platforms, or for linux/amd64 and linux/arm64 without any. The
+#     repository's nfpm config is packaging/nfpm.yaml; see _deb.yml for what it must hold.
 #   - go-release-sign, true or false: whether to sign the release's checksums. The repository
 #     needs a release environment that admits only v* tags, which OpenBao's release-signing role
 #     requires; see _gpg-sign.yml.
@@ -71,7 +78,7 @@ name: Release
 #   - GO_RELEASE_COMMANDS, the commands input: the packages to ship as binaries, as directories of
 #     the root module such as ./cmd/app, separated by spaces. Without it, every package main of
 #     the root module outside internal directories, which the go command skips testdata, vendor, _
-#     and . directories and nested modules of by itself.
+#     and . directories and nested modules of by itself. The .deb packs the same commands.
 #   - GO_RELEASE_IMAGE, the image-package input: the package the image is built from. Without it,
 #     the root package.
 # - The org's variable DOCKERHUB_USERNAME, the dockerhub-username input, and secret
@@ -98,6 +105,8 @@ name: Release
 #   defaultBaseImage or baseImageOverrides. OpenBao, which loads plugins from such images,
 #   takes the binary's path from the entrypoint, so binary_name needs no setting there.
 # - The image's reference is attached as <binary>_<version>_image.txt.
+# - A .deb is attached as <package>_<version>_<architecture>.deb, with the package name the nfpm
+#   config gives and the Debian architecture, such as amd64 or armhf.
 # - The checksums are attached as <repository>_<version>_SHA256SUMS, and their signature as
 #   <repository>_<version>_SHA256SUMS.asc, after the repository's name.
 #
@@ -197,6 +206,9 @@ jobs:
       image: ${{ steps.properties.outputs.image }}
       sign: ${{ steps.properties.outputs.sign }}
       image-platforms: ${{ steps.properties.outputs.image-platforms }}
+      deb: ${{ steps.properties.outputs.deb }}
+      deb-platforms: ${{ steps.properties.outputs.deb-platforms }}
+      commands: ${{ steps.commands.outputs.commands }}
       release-id: ${{ steps.draft.outputs.release-id }}
     steps:
       - name: Checkout Repository
@@ -280,15 +292,24 @@ jobs:
           fi
           sign="$(jq -r '(.["go-release-sign"] // false) | tostring' <<< "$PROPERTIES")"
           [[ "$sign" == true ]] || sign=false
+          deb="$(jq -r '(.["go-release-deb"] // false) | tostring' <<< "$PROPERTIES")"
+          [[ "$deb" == true ]] || deb=false
+          deb_platforms='[]'
+          if [[ "$deb" == true ]]; then
+            deb_platforms="$(jq -c '[.[] | select(startswith("linux/"))]
+              | if length == 0 then ["linux/amd64", "linux/arm64"] else . end' <<< "$platforms")"
+          fi
           {
             echo "platforms=$platforms"
             echo "image=$image"
             echo "image-platforms=$image_platforms"
             echo "sign=$sign"
+            echo "deb=$deb"
+            echo "deb-platforms=$deb_platforms"
           } >> "$GITHUB_OUTPUT"
-          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}. Sign: $sign."
+          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}. Deb: $deb$([[ "$deb" == true ]] && jq -r '" for " + join(", ")' <<< "$deb_platforms"). Sign: $sign."
       - name: Set up Go
-        if: steps.properties.outputs.platforms != '[]'
+        if: steps.properties.outputs.platforms != '[]' || steps.properties.outputs.deb == 'true'
         uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
@@ -300,13 +321,14 @@ jobs:
         env:
           COMMANDS: ${{ inputs.commands }}
           PLATFORMS: ${{ steps.properties.outputs.platforms }}
+          DEB: ${{ steps.properties.outputs.deb }}
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           fail() {
             echo "::error::$1"
             exit 1
           }
-          if [[ "$PLATFORMS" == '[]' ]]; then
+          if [[ "$PLATFORMS" == '[]' && "$DEB" != true ]]; then
             echo "binaries=[]" >> "$GITHUB_OUTPUT"
             echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built."
             exit 0
@@ -348,8 +370,17 @@ jobs:
             done
           fi
           if (( ${#selected[@]} == 0 )); then
+            [[ "$DEB" != true ]] \
+              || fail "The custom property go-release-deb is true, but the root module has no command to package."
             echo "binaries=[]" >> "$GITHUB_OUTPUT"
             echo "::notice::The root module has no command to ship, so no binaries are built."
+            exit 0
+          fi
+          # For the .deb's build, which packs every command, for its own platforms.
+          echo "commands=$(printf '%s\n' "${selected[@]}" | sort | paste -sd ' ')" >> "$GITHUB_OUTPUT"
+          if [[ "$PLATFORMS" == '[]' ]]; then
+            echo "binaries=[]" >> "$GITHUB_OUTPUT"
+            echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built; the .deb packs ${selected[*]}."
             exit 0
           fi
 
@@ -669,15 +700,39 @@ jobs:
           release-id: ${{ needs.tag.outputs.release-id }}
           token: ${{ steps.sts.outputs.token }}
 
+  deb:
+    name: Deb
+    needs: tag
+    if: needs.tag.outputs.deb == 'true'
+    # What the deb job of _deb.yml declares; a called job can't get more.
+    permissions:
+      contents: read # Check the repository out
+      id-token: write # Sign the attestation, and exchange for the Octo STS token that uploads
+      attestations: write # Store the attestation
+    # The sibling at this workflow's own tag. The build is the binaries job's, with the same flags,
+    # for every command at once, into $BUILD_DIR under each command's binary name; _deb.yml sets
+    # GOOS, GOARCH and GOARM. Find Commands checks the commands against a strict pattern.
+    uses: $/.github/workflows/_deb.yml
+    with:
+      setup: go
+      build: >-
+        go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME
+        -X main.commit=$(git rev-parse HEAD)" -o "$BUILD_DIR/" ${{ needs.tag.outputs.commands }}
+      platforms: ${{ needs.tag.outputs.deb-platforms }}
+      version: ${{ needs.tag.outputs.version }}
+      epoch: ${{ needs.tag.outputs.epoch }}
+      release-id: ${{ needs.tag.outputs.release-id }}
+
   checksums:
     name: Checksums
-    needs: [tag, binaries, image]
-    # Once every asset is attached: the binaries and the image passed, or had nothing to build. A
-    # failed asset leaves the release unsigned, and the draft unfit to publish anyway.
+    needs: [tag, binaries, image, deb]
+    # Once every asset is attached: the binaries, the image and the packages passed, or had nothing
+    # to build. A failed asset leaves the release unsigned, and the draft unfit to publish anyway.
     if: >-
       always() && needs.tag.result == 'success' && needs.tag.outputs.sign == 'true'
       && (needs.binaries.result == 'success' || needs.binaries.result == 'skipped')
       && (needs.image.result == 'success' || needs.image.result == 'skipped')
+      && (needs.deb.result == 'success' || needs.deb.result == 'skipped')
     # A private or internal repository runs this on BuildPulse's runner, which has no egress
     # firewall.
     runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
@@ -829,7 +884,7 @@ jobs:
 
   finish:
     name: Finish
-    needs: [tag, binaries, image, checksums, sign, signature]
+    needs: [tag, binaries, image, deb, checksums, sign, signature]
     # After the attaching jobs, whether they passed, failed or were skipped: merging moves only text.
     if: always() && needs.tag.result == 'success'
     # A private or internal repository runs this on BuildPulse's runner, which has no egress

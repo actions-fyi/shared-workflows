@@ -13,7 +13,9 @@ name: Distribute
 # - Verify checks that the tag is a vMAJOR.MINOR.PATCH version, verifies GitHub's release
 #   attestation of the release, and verifies every asset twice: that the release attestation lists
 #   it, and that the release workflow input signed its provenance at this tag and for the commit
-#   the tag points at. An asset anyone attached by hand, or a draft another workflow wrote, fails.
+#   the tag points at; a .deb, the deb-workflow input, which builds and attests the packages the
+#   release workflow calls it for. An asset anyone attached by hand, or a draft another workflow
+#   wrote, fails.
 # - Image tags each image whose reference the release workflow attached, as
 #   <binary>_<version>_image.txt, with the tag, after verifying the image's attestation in the
 #   registry. It moves latest only when the release is the one GitHub marks as the repository's
@@ -43,6 +45,13 @@ on:
         type: string
         required: false
         default: actions-fyi/shared-workflows/.github/workflows/_go-release.yml
+      deb-workflow:
+        description: >-
+          The workflow that must have signed the provenance of the .deb assets: the packaging
+          workflow the release workflow calls, as owner/repository/path.
+        type: string
+        required: false
+        default: actions-fyi/shared-workflows/.github/workflows/_deb.yml
 
 permissions: {}
 
@@ -98,6 +107,7 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
           COMMIT: ${{ steps.release.outputs.commit }}
           SIGNER: ${{ inputs.release-workflow }}
+          DEB_SIGNER: ${{ inputs.deb-workflow }}
           REPOSITORY: ${{ github.repository }}
           ASSETS: ${{ runner.temp }}/assets
         run: |
@@ -105,8 +115,11 @@ jobs:
             echo "::error::$1"
             exit 1
           }
-          [[ "$SIGNER" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$ ]] \
+          workflow='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$'
+          [[ "$SIGNER" =~ $workflow ]] \
             || fail "The release-workflow input $SIGNER isn't owner/repository/.github/workflows/file."
+          [[ "$DEB_SIGNER" =~ $workflow ]] \
+            || fail "The deb-workflow input $DEB_SIGNER isn't owner/repository/.github/workflows/file."
           mkdir -p "$ASSETS"
           total="$(gh release view "$TAG" --repo "$REPOSITORY" --json assets --jq '.assets | length')" \
             || fail "Couldn't read the release $TAG."
@@ -124,10 +137,12 @@ jobs:
             name="${file##*/}"
             gh release verify-asset "$TAG" "$file" --repo "$REPOSITORY" > /dev/null \
               || fail "$name isn't in the release attestation of $TAG."
-            gh attestation verify "$file" --repo "$REPOSITORY" --signer-workflow "$SIGNER" \
+            signer="$SIGNER"
+            [[ "$name" == *.deb ]] && signer="$DEB_SIGNER"
+            gh attestation verify "$file" --repo "$REPOSITORY" --signer-workflow "$signer" \
               --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners \
               > /dev/null \
-              || fail "$name has no provenance that $SIGNER signed for $TAG at $COMMIT."
+              || fail "$name has no provenance that $signer signed for $TAG at $COMMIT."
             count=$((count + 1))
             if [[ "$name" == *_image.txt ]]; then
               ref="$(head -n 1 "$file")"
@@ -137,7 +152,7 @@ jobs:
             fi
           done
           echo "images=$images" >> "$GITHUB_OUTPUT"
-          echo "::notice::Verified $count asset(s) of $TAG, signed by $SIGNER at $COMMIT."
+          echo "::notice::Verified $count asset(s) of $TAG, signed by $SIGNER, or $DEB_SIGNER for a .deb, at $COMMIT."
 
   image:
     name: Image

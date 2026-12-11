@@ -1,0 +1,280 @@
+name: Package
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and builds a release's Debian packages: the caller is the
+# release workflow of the repository's language, _go-release.yml for Go, which calls it on the push
+# of a v* tag when the repository's custom property go-release-deb is true. It runs as part of the
+# caller's run, in the released repository's context.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# One job per platform builds the files to package with the build input, packs them with nfpm into
+# a .deb as the repository's nfpm config says, and attaches the .deb to the draft with the attach
+# action, which attests its provenance. What the job builds, it also attests and uploads: the build
+# runs here, not in the caller, so the attestation names this workflow, and _distribute.yml verifies
+# a .deb against it. The .deb itself isn't signed: apt checks a package through the signed index of
+# the repository that serves it.
+#
+# The job:
+# - Checks the inputs and finds the Debian architecture of its platform, as nfpm names it:
+#   linux/386 is i386, linux/arm/v5 armel, linux/arm/v6 and v7 armhf, linux/ppc64le ppc64el,
+#   linux/mips64le mips64el, and the others keep their GOARCH.
+# - Sets the language up: setup go installs the Go of the root go.mod, its toolchain directive,
+#   else its go directive, and sets GOOS, GOARCH, GOARM and CGO_ENABLED=0 for the build.
+# - Runs the build input with bash in the repository's root. It writes the files to package into
+#   the empty directory $BUILD_DIR.
+# - Runs nfpm with the config input, which must take its version and architecture from the
+#   environment, and its files from $BUILD_DIR, with expand: true on each of them:
+#     version: ${VERSION}
+#     arch: ${ARCH}
+#     contents:
+#       - src: ${BUILD_DIR}/app
+#         dst: /usr/bin/app
+#         expand: true
+#   VERSION is the version input; nfpm writes a prerelease's - as ~, so 1.2.0~rc.1 sorts before
+#   1.2.0. ARCH is the platform's architecture in nfpm's names: GOARCH, with the ARM version
+#   appended for 32-bit ARM, such as arm7.
+# - Checks the package nfpm wrote: one .deb, of a valid package name, at that Debian version and
+#   architecture, so a config that hard-codes either fails rather than attach the wrong package.
+#
+# Builds are reproducible from the tag: SOURCE_DATE_EPOCH is the epoch input, which dates nfpm's
+# entries, and Go builds with -trimpath in the build input. Nothing is cached: a cache another ref
+# saved must not reach a release.
+#
+# Names: the .deb is attached as <package>_<version>_<architecture>.deb, where the version is the
+# version input, with - rather than ~, since an asset's name allows only letters, digits and . _ -.
+# Its Version field keeps nfpm's ~.
+#
+# Tokens:
+# - GITHUB_TOKEN holds contents: read.
+# - The OIDC token signs the attestation with Sigstore, keyless, and exchanges for the Octo STS
+#   token, identity go-release of the org's .github repository, which uploads to the draft. Its
+#   trust policy lets this workflow, at a v* tag of this repository, run on a v* tag of the org's
+#   repositories, get it, as it lets _go-release.yml.
+#
+# The calling job must grant what the job below declares, or the call fails before anything runs:
+#   contents: read      # check the repository out
+#   id-token: write     # exchange for the Octo STS token; sign the attestation
+#   attestations: write # store the attestation
+on:
+  workflow_call:
+    inputs:
+      setup:
+        description: The language to set up for the build. Only go so far.
+        type: string
+        required: true
+      build:
+        description: >-
+          A bash command, run in the repository's root, that writes the files to package into the
+          directory $BUILD_DIR.
+        type: string
+        required: true
+      config:
+        description: The nfpm config, as a path from the repository's root.
+        type: string
+        required: false
+        default: packaging/nfpm.yaml
+      platforms:
+        description: >-
+          The platforms to package, as a JSON array of linux GOOS/GOARCH pairs, with the ARM
+          version for 32-bit ARM, such as ["linux/amd64", "linux/arm/v7"].
+        type: string
+        required: true
+      version:
+        description: The version to package, as the tag without its v, such as 1.2.0 or 1.2.0-rc.1.
+        type: string
+        required: true
+      epoch:
+        description: The SOURCE_DATE_EPOCH of the build, the tagged commit's time.
+        type: string
+        required: true
+      release-id:
+        description: The id of the draft release to attach the packages to.
+        type: string
+        required: true
+
+permissions: {}
+
+env:
+  # Packs the .deb.
+  # renovate: datasource=go depName=github.com/goreleaser/nfpm/v2
+  NFPM_VERSION: v2.49.1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deb:
+    name: Deb (${{ matrix.platform }})
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs there, on arm64, which is cheaper and builds the same package, since every
+    # platform is cross-compiled without cgo.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-arm64-2x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read # Check the repository out
+      id-token: write # Sign the attestation, and exchange for the Octo STS token that uploads
+      attestations: write # Store the attestation
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms) }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Values of the caller, never run here: each is checked against a strict pattern.
+      - name: Check Inputs
+        id: inputs
+        env:
+          SETUP: ${{ inputs.setup }}
+          CONFIG: ${{ inputs.config }}
+          PLATFORM: ${{ matrix.platform }}
+          PLATFORMS: ${{ inputs.platforms }}
+          VERSION: ${{ inputs.version }}
+          EPOCH: ${{ inputs.epoch }}
+          RELEASE_ID: ${{ inputs.release-id }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [[ "$SETUP" == go ]] || fail "The setup input $SETUP isn't one this workflow sets up: go."
+          [[ "$CONFIG" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ && ! "$CONFIG" =~ (^|/)\.\.?(/|$) ]] \
+            || fail "The config input $CONFIG isn't a path from the repository's root."
+          [[ -f "$CONFIG" && ! -L "$CONFIG" ]] || fail "The nfpm config $CONFIG isn't a file of the repository."
+          number='(0|[1-9][0-9]*)'
+          identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          [[ "$VERSION" =~ ^$number\.$number\.$number(-$identifier(\.$identifier)*)?$ ]] \
+            || fail "The version input $VERSION isn't MAJOR.MINOR.PATCH with an optional -prerelease suffix."
+          [[ "$EPOCH" =~ ^[0-9]+$ ]] || fail "The epoch input must be a Unix time."
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "The release-id input must be a release's id."
+
+          # The Debian architecture nfpm writes for a platform, from nfpm's own table.
+          debian() {
+            [[ "$1" =~ ^linux/([a-z0-9]+)(/v([0-9]+))?$ ]] || return 1
+            local goarch="${BASH_REMATCH[1]}" variant="${BASH_REMATCH[3]}"
+            if [[ "$goarch" == arm ]]; then
+              case "$variant" in
+                5) echo armel ;;
+                6 | 7) echo armhf ;;
+                *) return 1 ;;
+              esac
+              return
+            fi
+            [[ -z "$variant" ]] || return 1
+            case "$goarch" in
+              386) echo i386 ;;
+              ppc64le) echo ppc64el ;;
+              mips64le) echo mips64el ;;
+              amd64 | arm64 | riscv64 | s390x | loong64) echo "$goarch" ;;
+              *) return 1 ;;
+            esac
+          }
+          # Two platforms of one Debian architecture would attach packages of one name, and one
+          # would replace the other.
+          declare -A seen
+          while IFS= read -r other; do
+            architecture="$(debian "$other")" \
+              || fail "The platforms input holds $other, which this workflow doesn't package: linux/amd64, arm64, 386, arm/v5, arm/v6, arm/v7, ppc64le, s390x, riscv64, mips64le or loong64."
+            [[ -z "${seen[$architecture]:-}" ]] \
+              || fail "The platforms ${seen[$architecture]} and $other are both the Debian architecture $architecture; package one of them."
+            seen[$architecture]="$other"
+          done < <(jq -r '.[]' <<< "$PLATFORMS")
+
+          architecture="$(debian "$PLATFORM")" || fail "The platform $PLATFORM isn't one this workflow packages."
+          IFS=/ read -r _ goarch variant <<< "$PLATFORM"
+          {
+            echo "goarch=$goarch"
+            echo "goarm=${variant#v}"
+            echo "arch=$goarch${variant#v}"
+            echo "architecture=$architecture"
+            echo "deb-version=${VERSION/-/\~}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Set up Go
+        if: inputs.setup == 'go'
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Installed with GOTOOLCHAIN=auto, since it may need a newer Go than the repository's; the go
+      # command verifies it against the checksum database.
+      - name: Install nfpm
+        env:
+          GOTOOLCHAIN: auto
+          GOBIN: ${{ runner.temp }}/bin
+        run: |
+          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION"
+          echo "$GOBIN" >> "$GITHUB_PATH"
+      # The caller's command, from the environment: it builds the repository's code at the tag,
+      # which only release managers can push.
+      - name: Build
+        id: build
+        env:
+          BUILD: ${{ inputs.build }}
+          GOOS: linux
+          GOARCH: ${{ steps.inputs.outputs.goarch }}
+          # Empty, and so unset, except for 32-bit ARM.
+          GOARM: ${{ steps.inputs.outputs.goarm }}
+          CGO_ENABLED: '0'
+          SOURCE_DATE_EPOCH: ${{ inputs.epoch }}
+        run: |
+          BUILD_DIR="$(mktemp -d "$RUNNER_TEMP/deb-build.XXXXXXXX")"
+          export BUILD_DIR
+          [[ -n "$GOARM" ]] || unset GOARM
+          if ! bash -euo pipefail -c "$BUILD"; then
+            echo "::error::The build input failed for $GOOS/$GOARCH${GOARM:+/v$GOARM}."
+            exit 1
+          fi
+          echo "directory=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+          ls -l "$BUILD_DIR"
+      - name: Package
+        id: package
+        env:
+          CONFIG: ${{ inputs.config }}
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ steps.inputs.outputs.arch }}
+          BUILD_DIR: ${{ steps.build.outputs.directory }}
+          SOURCE_DATE_EPOCH: ${{ inputs.epoch }}
+          ARCHITECTURE: ${{ steps.inputs.outputs.architecture }}
+          DEB_VERSION: ${{ steps.inputs.outputs.deb-version }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          output="$(mktemp -d "$RUNNER_TEMP/deb.XXXXXXXX")"
+          nfpm package --config "$CONFIG" --packager deb --target "$output/" \
+            || fail "nfpm couldn't package $CONFIG for $ARCHITECTURE."
+          files=("$output"/*)
+          (( ${#files[@]} == 1 )) && [[ "${files[0]}" == *.deb && -f "${files[0]}" ]] \
+            || fail "nfpm didn't write exactly one .deb."
+          deb="${files[0]}"
+          package="$(dpkg-deb --field "$deb" Package)"
+          version="$(dpkg-deb --field "$deb" Version)"
+          architecture="$(dpkg-deb --field "$deb" Architecture)"
+          [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]+$ ]] \
+            || fail "The package's name $package isn't a Debian package name."
+          [[ "$version" == "$DEB_VERSION" ]] \
+            || fail "The package's version is $version, not $DEB_VERSION; take it from \${VERSION} in $CONFIG."
+          [[ "$architecture" == "$ARCHITECTURE" ]] \
+            || fail "The package's architecture is $architecture, not $ARCHITECTURE; take it from \${ARCH} in $CONFIG."
+          file="$output/${package}_${VERSION}_${architecture}.deb"
+          mv -- "$deb" "$file"
+          dpkg-deb --info "$file"
+          dpkg-deb --contents "$file"
+          sha256sum "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      - name: Attach Package
+        uses: $/.github/actions/attach
+        with:
+          path: ${{ steps.package.outputs.file }}
+          release-id: ${{ inputs.release-id }}
+          token: ${{ steps.sts.outputs.token }}
