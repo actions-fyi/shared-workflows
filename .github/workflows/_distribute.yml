@@ -27,15 +27,16 @@ name: Distribute
 #   - Apt Index downloads the .deb assets, reads the suite's current Release and Packages files
 #     from the repository, replaces the entries of the same package, version and architecture
 #     with the new ones, which apt-ftparchive writes, and writes the suite's new Release with
-#     apt-ftparchive. A stable release goes to the suite stable, a prerelease to the suite
-#     prerelease, so stable users never get a release candidate.
+#     apt-ftparchive, with Acquire-By-Hash: yes and a copy of each Packages file under by-hash/.
+#     A stable release goes to the suite stable, a prerelease to the suite prerelease, so stable
+#     users never get a release candidate.
 #   - Sign InRelease and Sign Release call _gpg-sign.yml, the sibling at this workflow's own tag,
 #     which signs Release with the org's release key in OpenBao: clearsigned as InRelease, and
 #     detached as Release.gpg.
 #   - Apt Publish logs in to OpenBao with the job's OIDC token, reads short-lived R2 credentials
 #     of the bucket behind the repository from the Cloudflare secrets engine, and uploads the
-#     packages, then the Packages files, then Release, Release.gpg and InRelease, so an apt client
-#     that sees the new InRelease finds everything it lists.
+#     packages, then the Packages files and their by-hash copies, then Release, Release.gpg and
+#     InRelease, so an apt client that sees the new InRelease finds everything it lists.
 #
 # A broken version is withdrawn by releasing a new patch, and by moving latest off it; the release
 # stays, since it's immutable.
@@ -49,10 +50,13 @@ name: Distribute
 #   pool/main/<first letter>/<package>/<asset>.deb
 #   dists/<suite>/{InRelease,Release,Release.gpg}
 #   dists/<suite>/main/binary-<architecture>/{Packages,Packages.gz}
+#   dists/<suite>/main/binary-<architecture>/by-hash/{SHA256,SHA512}/<hash>
 # with the sources entry
 #   deb [signed-by=<the release key>] https://apt.actions.fyi stable main
-# The packages are uploaded as immutable; the index files with Cache-Control: no-cache, so
-# Cloudflare's cache never serves an InRelease with stale Packages. Apt Index reads the current
+# The packages and the by-hash copies are uploaded as immutable, and never deleted: an apt client
+# fetches the Packages file by the hash its InRelease names, so one that read the previous InRelease
+# still finds its Packages while a new one is uploaded. The other index files get Cache-Control:
+# no-cache, so Cloudflare's cache never serves a stale InRelease. Apt Index reads the current
 # index over HTTPS, uncached. Two releases of different repositories published at the same moment
 # can race on a suite's index, and the later upload drops the other's entries: publish one at a
 # time, and re-run a release's distribution to add its entries back.
@@ -459,6 +463,8 @@ jobs:
             -o "APT::FTPArchive::Release::Architectures=$ARCHITECTURES" \
             -o APT::FTPArchive::Release::Components=main \
             -o "APT::FTPArchive::Release::Description=actions-fyi $SUITE packages" \
+            -o APT::FTPArchive::Release::Acquire-By-Hash=yes \
+            -o APT::FTPArchive::DoByHash=true \
             .) > "$release/Release"
           cp -- "$release/Release" "$TREE/dists/$SUITE/Release"
           cat "$release/Release"
@@ -616,7 +622,7 @@ jobs:
               return data;
             };
 
-            // Every file of the tree, packages first, then the index, InRelease last.
+            // Every file of the tree, packages first, then the index and its by-hash copies, InRelease last.
             const files = fs.readdirSync(env.TREE, { recursive: true, withFileTypes: true })
               .filter((entry) => entry.isFile())
               .map((entry) => path.relative(env.TREE, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'));
@@ -665,8 +671,9 @@ jobs:
               const day = time.slice(0, 8);
               const hash = sha256(body);
               const headers = {
-                'cache-control': file.startsWith('pool/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+                'cache-control': file.startsWith('pool/') || file.includes('/by-hash/') ? 'public, max-age=31536000, immutable' : 'no-cache',
                 'content-type': file.endsWith('.deb') ? 'application/vnd.debian.binary-package'
+                  : file.includes('/by-hash/') ? 'application/octet-stream'
                   : file.endsWith('.gz') ? 'application/gzip' : 'text/plain; charset=utf-8',
                 host: url.host,
                 'x-amz-content-sha256': hash,
