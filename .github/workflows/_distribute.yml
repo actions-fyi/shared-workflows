@@ -23,7 +23,7 @@ name: Distribute
 # - Go Proxy asks proxy.golang.org for the module's new version, so pkg.go.dev lists it without
 #   waiting for someone to fetch it. Library modules, which have no assets, get only this.
 # - Apt Index, Sign InRelease, Sign Release and Apt Publish add the release's .deb assets to the
-#   org's apt repository, when the custom property go-release-apt is true:
+#   org's apt repository, when the custom property go-release-features holds apt:
 #   - Apt Index downloads the .deb assets, reads the suite's current Release and Packages files
 #     from the repository, replaces the entries of the same package, version and architecture
 #     with the new ones, which apt-ftparchive writes, and writes the suite's new Release with
@@ -165,8 +165,8 @@ jobs:
           DEB_SIGNER: ${{ inputs.deb-workflow }}
           REPOSITORY: ${{ github.repository }}
           ASSETS: ${{ runner.temp }}/assets
-          # A value of the event, compared, never run.
-          APT: ${{ github.event.repository.custom_properties['go-release-apt'] }}
+          # A value of the event, read with jq, never run.
+          FEATURES: ${{ toJSON(github.event.repository.custom_properties['go-release-features']) }}
         run: |
           fail() {
             echo "::error::$1"
@@ -213,11 +213,11 @@ jobs:
           done
           echo "images=$images" >> "$GITHUB_OUTPUT"
           apt=false
-          if [[ "$APT" == true ]]; then
+          if jq -e 'if type == "array" then index("apt") != null else . == "apt" end' <<< "$FEATURES" > /dev/null; then
             if (( debs > 0 )); then
               apt=true
             else
-              echo "::notice::The custom property go-release-apt is true, but $TAG has no .deb to add to the apt repository."
+              echo "::notice::The custom property go-release-features holds apt, but $TAG has no .deb to add to the apt repository."
             fi
           fi
           echo "apt=$apt" >> "$GITHUB_OUTPUT"

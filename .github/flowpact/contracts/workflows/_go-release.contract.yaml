@@ -23,7 +23,7 @@ interface:
       type: string
       required: false
       default: ''
-      description: The package of the root module the image is built from, as a directory such as ./cmd/server, when the custom property go-release-image is true. Empty for the root package.
+      description: The package of the root module the image is built from, as a directory such as ./cmd/server, when the custom property go-release-features holds image. Empty for the root package.
   secrets:
     CF_ACCESS_CLIENT_ID:
       required: false
