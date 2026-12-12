@@ -192,8 +192,12 @@ jobs:
     # Advisory: an expired token, an unshared secret or an Anthropic outage must not block merging
     # in every repository the ruleset targets.
     continue-on-error: true
+    # The group holds the commit, so only a job of the same commit is cancelled, such as an attempt
+    # a re-run replaces. Keyed on the ref alone, a job of an older push that started late, behind a
+    # queue, cancelled the newer push's job. Older pushes' runs are the caller's to cancel, with a
+    # workflow-level concurrency group, as claude-review.yml of this repository does.
     concurrency:
-      group: claude-review-${{ github.ref }}
+      group: claude-review-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
       cancel-in-progress: true
     permissions:
       contents: read # Check out the pull request
@@ -465,7 +469,7 @@ jobs:
     needs: claude
     if: needs.claude.outputs.review != ''
     concurrency:
-      group: claude-review-${{ github.ref }}
+      group: claude-review-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
       cancel-in-progress: true
     permissions:
       contents: read # Check out the default branch, which claude-code-action needs on pull requests
@@ -492,7 +496,7 @@ jobs:
     runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     continue-on-error: true
     concurrency:
-      group: claude-review-${{ github.ref }}
+      group: claude-review-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
       cancel-in-progress: true
     permissions:
       pull-requests: write # Post the review
