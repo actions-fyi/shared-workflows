@@ -58,7 +58,9 @@ name: Distribute
 #   deb [signed-by=<the release key>] https://apt.actions.fyi stable main
 # The packages and the by-hash copies are uploaded as immutable, and never deleted: an apt client
 # fetches the Packages file by the hash its InRelease names, so one that read the previous InRelease
-# still finds its Packages while a new one is uploaded. The other index files get Cache-Control:
+# still finds its Packages while a new one is uploaded. The bucket locks pool/ against overwrites,
+# so Apt Publish skips a package the bucket already holds with the same SHA-256, from an earlier
+# attempt of the release, and fails on one that differs. The other index files get Cache-Control:
 # no-cache, so Cloudflare's cache never serves a stale InRelease. Apt Index reads the current
 # index over HTTPS, uncached. Two releases of different repositories published at the same moment
 # can race on a suite's index, and the later upload drops the other's entries: publish one at a
@@ -711,44 +713,71 @@ jobs:
 
             const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
             const hmac = (key, data) => crypto.createHmac('sha256', key).update(data).digest();
-            const put = async (file) => {
-              const body = fs.readFileSync(path.join(env.TREE, file));
+            // One signed S3 request: PUT uploads the file's bytes with its headers, GET reads the object.
+            const send = async (method, file, body) => {
               const url = new URL(`${endpoint}/${env.R2_BUCKET}/${file}`);
               const time = new Date().toISOString().replace(/[-:]|\.\d{3}/g, '');
               const day = time.slice(0, 8);
-              const hash = sha256(body);
+              const hash = sha256(body ?? '');
               const headers = {
-                'cache-control': file.startsWith('pool/') || file.includes('/by-hash/') ? 'public, max-age=31536000, immutable' : 'no-cache',
-                'content-type': file.endsWith('.deb') ? 'application/vnd.debian.binary-package'
-                  : file.includes('/by-hash/') ? 'application/octet-stream'
-                  : file.endsWith('.gz') ? 'application/gzip' : 'text/plain; charset=utf-8',
+                ...(method === 'PUT' && {
+                  'cache-control': file.startsWith('pool/') || file.includes('/by-hash/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+                  'content-type': file.endsWith('.deb') ? 'application/vnd.debian.binary-package'
+                    : file.includes('/by-hash/') ? 'application/octet-stream'
+                    : file.endsWith('.gz') ? 'application/gzip' : 'text/plain; charset=utf-8',
+                }),
                 host: url.host,
                 'x-amz-content-sha256': hash,
                 'x-amz-date': time,
               };
               const names = Object.keys(headers).sort();
-              const request = ['PUT', url.pathname, '', ...names.map((name) => `${name}:${headers[name]}`), '', names.join(';'), hash].join('\n');
+              const request = [method, url.pathname, '', ...names.map((name) => `${name}:${headers[name]}`), '', names.join(';'), hash].join('\n');
               const scope = `${day}/auto/s3/aws4_request`;
               const signing = ['aws4_request', 's3', 'auto', day].reduceRight((key, part) => hmac(key, part), `AWS4${secret}`);
               const signature = crypto.createHmac('sha256', signing)
                 .update(['AWS4-HMAC-SHA256', time, scope, sha256(request)].join('\n')).digest('hex');
               const { host, ...sent } = headers;
               sent.authorization = `AWS4-HMAC-SHA256 Credential=${id}/${scope}, SignedHeaders=${names.join(';')}, Signature=${signature}`;
-              return fetch(url, { method: 'PUT', headers: sent, body });
+              return fetch(url, { method, headers: sent, body });
             };
-            for (const file of files) {
+            // Retries what fresh credentials or R2 may answer for a while; returns the response, or
+            // null after failing the step. A GET also accepts 404.
+            const s3 = async (method, file, body) => {
+              const doing = method === 'GET' ? 'Reading' : 'Uploading';
               for (let attempt = 1; ; attempt++) {
-                const response = await put(file);
-                if (response.ok) break;
+                const response = await send(method, file, body);
+                if (response.ok || (method === 'GET' && response.status === 404)) return response;
                 const retry = [401, 403].includes(response.status) || response.status >= 500;
                 if (!retry || attempt === 6) {
-                  core.setFailed(`Uploading ${file} failed with HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
-                  return;
+                  core.setFailed(`${doing} ${file} failed with HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
+                  return null;
                 }
                 await response.text();
-                core.info(`Uploading ${file} failed with HTTP ${response.status}, attempt ${attempt} of 6; trying again.`);
+                core.info(`${doing} ${file} failed with HTTP ${response.status}, attempt ${attempt} of 6; trying again.`);
                 await new Promise((resolve) => setTimeout(resolve, attempt * 5000));
               }
+            };
+            for (const file of files) {
+              const body = fs.readFileSync(path.join(env.TREE, file));
+              // The bucket locks pool/ against overwrites, so a package an earlier attempt of this
+              // release uploaded is left as it is. One that differs from this release's is never
+              // replaced: the job fails before it touches the index.
+              if (file.startsWith('pool/')) {
+                const existing = await s3('GET', file);
+                if (!existing) return;
+                if (existing.status !== 404) {
+                  const held = sha256(Buffer.from(await existing.arrayBuffer()));
+                  if (held === sha256(body)) {
+                    core.info(`Skipped ${file}, which the bucket already holds with the same SHA-256.`);
+                    continue;
+                  }
+                  core.setFailed(`The bucket already holds ${file} with SHA-256 ${held}, not this release's ${sha256(body)}. Packages in the pool are never replaced.`);
+                  return;
+                }
+              }
+              const response = await s3('PUT', file, body);
+              if (!response) return;
+              await response.text();
               core.info(`Uploaded ${file}`);
             }
             core.notice(`Published ${files.filter((file) => file.startsWith('pool/')).length} package(s) to the ${env.SUITE} suite of https://apt.actions.fyi.`);
