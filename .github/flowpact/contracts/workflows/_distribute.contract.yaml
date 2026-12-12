@@ -19,5 +19,33 @@ interface:
       required: false
       default: actions-fyi/shared-workflows/.github/workflows/_go-release.yml
       description: "The workflow that must have signed the assets' provenance: the release workflow of the repository's language, as owner/repository/path."
+  secrets:
+    CF_ACCESS_CLIENT_ID:
+      required: false
+    CF_ACCESS_CLIENT_SECRET:
+      required: false
   outputs: {}
+calls:
+  - job: sign-inrelease
+    uses: .github/workflows/_gpg-sign.yml
+    with:
+      artifact: ${{ needs.apt-index.outputs.release }}
+      format: clearsign
+      signatures: ${{ needs.apt-index.outputs.release }}-clearsigned
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+    needs:
+      - apt-index
+  - job: sign-release
+    uses: .github/workflows/_gpg-sign.yml
+    with:
+      artifact: ${{ needs.apt-index.outputs.release }}
+      format: ascii-armor
+      signatures: ${{ needs.apt-index.outputs.release }}-detached
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+    needs:
+      - apt-index
 consumers: []
