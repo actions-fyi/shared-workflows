@@ -33,6 +33,22 @@ interface:
       description: The name of the artifact holding the signatures.
       value: ${{ jobs.sign.outputs.signatures }}
 consumers:
+  - from: .github/workflows/_distribute.yml
+    job: sign-inrelease
+    passes:
+      - artifact
+      - format
+      - signatures
+    reads:
+      - signatures
+  - from: .github/workflows/_distribute.yml
+    job: sign-release
+    passes:
+      - artifact
+      - format
+      - signatures
+    reads:
+      - signatures
   - from: .github/workflows/_go-release.yml
     job: sign
     passes:
