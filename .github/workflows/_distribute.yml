@@ -27,7 +27,10 @@ name: Distribute
 #   - Apt Index downloads the .deb assets, reads the suite's current Release and Packages files
 #     from the repository, replaces the entries of the same package, version and architecture
 #     with the new ones, which apt-ftparchive writes, and writes the suite's new Release with
-#     apt-ftparchive, with Acquire-By-Hash: yes and a copy of each Packages file under by-hash/.
+#     apt-ftparchive, with Acquire-By-Hash: yes, a Valid-Until 7 days after its Date, and a copy
+#     of each Packages file under by-hash/. The daily re-sign workflow of actions-fyi/apt moves
+#     Date and Valid-Until on between releases, so a mirror or an attacker can't keep serving an
+#     old index for longer than that.
 #     A stable release goes to the suite stable, a prerelease to the suite prerelease, so stable
 #     users never get a release candidate.
 #   - Sign InRelease and Sign Release call _gpg-sign.yml, the sibling at this workflow's own tag,
@@ -464,6 +467,7 @@ jobs:
             -o APT::FTPArchive::Release::Components=main \
             -o "APT::FTPArchive::Release::Description=actions-fyi $SUITE packages" \
             -o APT::FTPArchive::Release::Acquire-By-Hash=yes \
+            -o APT::FTPArchive::Release::ValidTime=604800 \
             -o APT::FTPArchive::DoByHash=true \
             .) > "$release/Release"
           cp -- "$release/Release" "$TREE/dists/$SUITE/Release"
