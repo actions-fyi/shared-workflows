@@ -13,6 +13,9 @@ name: GPG Sign
 #   request's or a branch's copy gets nothing, and the file must keep this name and path.
 # - environment is release: the job runs in the caller's release environment, which only signing
 #   repositories have, and which admits only v* tags. Creating it is the per-repository opt-in.
+#   Check Environment reads it before the login and stops unless the tag rule v* is its only
+#   deployment rule and it has required reviewers. Required reviewers exist on public
+#   repositories only, on the org's plan, so only a public repository can sign.
 # - ref is refs/tags/v* and ref_type is tag: the caller runs for a release tag, which the tag
 #   ruleset lets only release managers create, and never move or delete.
 # - repository_owner_id is actions-fyi's.
@@ -93,6 +96,7 @@ jobs:
     # On a v* tag, the caller's release environment, limited to v* tags. deployment: false uses it
     # for its protection rules without recording a deployment for every signature. On any other
     # ref, no environment: the test role doesn't ask for one.
+    # Check Environment reads the same name.
     environment:
       name: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
       deployment: false
@@ -150,6 +154,42 @@ jobs:
           fi
           echo "signatures=${SIGNATURES:-$ARTIFACT-signatures}" >> "$GITHUB_OUTPUT"
           exit "$failed"
+      # OpenBao's role trusts the release environment to hold the run back for a person and to
+      # admit only release tags, but the caller's admins set it up. Reads it through the API before
+      # the OIDC token is requested, and stops unless only the tag pattern v* may deploy to it and
+      # it has required reviewers. A public repository's environment needs no permission to read.
+      # On a v* tag only: the test role needs no environment.
+      - name: Check Environment
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/github-script@v9.0.0
+        env:
+          ENVIRONMENT: release
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const environment_name = process.env.ENVIRONMENT;
+            let environment;
+            try {
+              ({ data: environment } = await github.rest.repos.getEnvironment({ owner, repo, environment_name }));
+            } catch (error) {
+              core.setFailed(`Reading the environment ${environment_name} of ${owner}/${repo} failed: ${error.message}`);
+              return;
+            }
+            const problems = [];
+            if (environment.deployment_branch_policy?.custom_branch_policies !== true) {
+              problems.push('Deployment branches and tags must be "Selected branches and tags", with only the tag rule v*.');
+            } else {
+              const rules = (await github.paginate(github.rest.repos.listDeploymentBranchPolicies, { owner, repo, environment_name, per_page: 100 }))
+                .map((rule) => `${rule.type ?? 'branch'} ${rule.name}`);
+              if (rules.length !== 1 || rules[0] !== 'tag v*') {
+                problems.push(`Its deployment rules are "${rules.join('", "') || 'none'}"; the only rule must be the tag rule v*.`);
+              }
+            }
+            const reviewers = environment.protection_rules?.find((rule) => rule.type === 'required_reviewers')?.reviewers ?? [];
+            if (reviewers.length === 0) problems.push('It must have required reviewers.');
+            if (problems.length > 0) {
+              core.setFailed(`The environment ${environment_name} of ${owner}/${repo} isn't set up for releases. ${problems.join(' ')}`);
+            }
       # Fresh, empty directories, so nothing but the artifact's files is signed.
       - name: Create Directories
         id: dirs
