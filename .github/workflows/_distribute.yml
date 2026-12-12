@@ -22,19 +22,53 @@ name: Distribute
 #   latest, so a prerelease, or a patch of an older line, never moves it.
 # - Go Proxy asks proxy.golang.org for the module's new version, so pkg.go.dev lists it without
 #   waiting for someone to fetch it. Library modules, which have no assets, get only this.
+# - Apt Index, Sign InRelease, Sign Release and Apt Publish add the release's .deb assets to the
+#   org's apt repository, when the custom property go-release-apt is true:
+#   - Apt Index downloads the .deb assets, reads the suite's current Release and Packages files
+#     from the repository, replaces the entries of the same package, version and architecture
+#     with the new ones, which apt-ftparchive writes, and writes the suite's new Release with
+#     apt-ftparchive. A stable release goes to the suite stable, a prerelease to the suite
+#     prerelease, so stable users never get a release candidate.
+#   - Sign InRelease and Sign Release call _gpg-sign.yml, the sibling at this workflow's own tag,
+#     which signs Release with the org's release key in OpenBao: clearsigned as InRelease, and
+#     detached as Release.gpg.
+#   - Apt Publish logs in to OpenBao with the job's OIDC token, reads short-lived R2 credentials
+#     of the bucket behind the repository from the Cloudflare secrets engine, and uploads the
+#     packages, then the Packages files, then Release, Release.gpg and InRelease, so an apt client
+#     that sees the new InRelease finds everything it lists.
 #
 # A broken version is withdrawn by releasing a new patch, and by moving latest off it; the release
 # stays, since it's immutable.
 #
-# Every job only reads the release and talks to GitHub's API, the registry and the module proxy: none
-# checks out or runs the repository's code, and none holds an OIDC token. So they run on standard
-# runners.
+# No job checks out or runs the repository's code. Verify, Image and Go Proxy only read the release
+# and talk to GitHub's API, the registry and the module proxy, and hold no OIDC token. The apt jobs
+# read the release's .deb assets, which Verify verified, and the signing and publishing ones hold an
+# OIDC token for OpenBao, in the caller's release environment.
+#
+# The apt repository is the bucket actions-fyi-apt, served at https://apt.actions.fyi:
+#   pool/main/<first letter>/<package>/<asset>.deb
+#   dists/<suite>/{InRelease,Release,Release.gpg}
+#   dists/<suite>/main/binary-<architecture>/{Packages,Packages.gz}
+# with the sources entry
+#   deb [signed-by=<the release key>] https://apt.actions.fyi stable main
+# The packages are uploaded as immutable; the index files with Cache-Control: no-cache, so
+# Cloudflare's cache never serves an InRelease with stale Packages. Apt Index reads the current
+# index over HTTPS, uncached. Two releases of different repositories published at the same moment
+# can race on a suite's index, and the later upload drops the other's entries: publish one at a
+# time, and re-run a release's distribution to add its entries back.
+#
+# The address, the JWT audience, the role, the credentials path, the bucket and the repository's
+# URL are constants in the jobs' env, not inputs: a caller that could set the address and the
+# audience would receive an OIDC token the real role accepts. OpenBao's apt-repo role accepts only
+# this file at a v* tag of this repository, in the caller's release environment, on a v* tag, and
+# its policy reads only the credentials of that bucket.
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
 #   contents: read      # verify: download the release's assets; go-proxy: read go.mod
 #   attestations: read  # verify, image: read the attestations
 #   packages: write     # image: tag the image
+#   id-token: write     # the apt jobs: log in to OpenBao
 on:
   workflow_call:
     inputs:
@@ -52,6 +86,17 @@ on:
         type: string
         required: false
         default: actions-fyi/shared-workflows/.github/workflows/_deb.yml
+    secrets:
+      CF_ACCESS_CLIENT_ID:
+        description: >-
+          The client ID of the Cloudflare Access service token in front of OpenBao, for the apt
+          jobs.
+        required: false
+      CF_ACCESS_CLIENT_SECRET:
+        description: >-
+          The client secret of the Cloudflare Access service token in front of OpenBao, for the
+          apt jobs.
+        required: false
 
 permissions: {}
 
@@ -77,6 +122,7 @@ jobs:
     outputs:
       commit: ${{ steps.release.outputs.commit }}
       images: ${{ steps.assets.outputs.images }}
+      apt: ${{ steps.assets.outputs.apt }}
     steps:
       - name: Check Release
         id: release
@@ -110,6 +156,8 @@ jobs:
           DEB_SIGNER: ${{ inputs.deb-workflow }}
           REPOSITORY: ${{ github.repository }}
           ASSETS: ${{ runner.temp }}/assets
+          # A value of the event, compared, never run.
+          APT: ${{ github.event.repository.custom_properties['go-release-apt'] }}
         run: |
           fail() {
             echo "::error::$1"
@@ -125,6 +173,7 @@ jobs:
             || fail "Couldn't read the release $TAG."
           if (( total == 0 )); then
             echo "images=[]" >> "$GITHUB_OUTPUT"
+            echo "apt=false" >> "$GITHUB_OUTPUT"
             echo "::notice::$TAG has no assets to verify, as a library module's release doesn't."
             exit 0
           fi
@@ -132,6 +181,7 @@ jobs:
             || fail "Couldn't download the assets of $TAG."
           images='[]'
           count=0
+          debs=0
           shopt -s nullglob
           for file in "$ASSETS"/*; do
             name="${file##*/}"
@@ -144,6 +194,7 @@ jobs:
               > /dev/null \
               || fail "$name has no provenance that $signer signed for $TAG at $COMMIT."
             count=$((count + 1))
+            [[ "$name" == *.deb ]] && debs=$((debs + 1))
             if [[ "$name" == *_image.txt ]]; then
               ref="$(head -n 1 "$file")"
               [[ "$ref" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] \
@@ -152,6 +203,15 @@ jobs:
             fi
           done
           echo "images=$images" >> "$GITHUB_OUTPUT"
+          apt=false
+          if [[ "$APT" == true ]]; then
+            if (( debs > 0 )); then
+              apt=true
+            else
+              echo "::notice::The custom property go-release-apt is true, but $TAG has no .deb to add to the apt repository."
+            fi
+          fi
+          echo "apt=$apt" >> "$GITHUB_OUTPUT"
           echo "::notice::Verified $count asset(s) of $TAG, signed by $SIGNER, or $DEB_SIGNER for a .deb, at $COMMIT."
 
   image:
@@ -255,3 +315,386 @@ jobs:
           info="$(curl -fsS --retry 5 --retry-all-errors --retry-delay 15 "$url")" \
             || fail "proxy.golang.org didn't serve $module@$TAG."
           echo "::notice::proxy.golang.org serves $module@$TAG: $info"
+
+  apt-index:
+    name: Apt Index
+    needs: verify
+    if: needs.verify.outputs.apt == 'true'
+    # Reads the release's .deb assets and the apt repository's index; runs none of the release's
+    # code. A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read # Download the release's .deb assets
+    env:
+      APT_URL: https://apt.actions.fyi
+      SUITE: ${{ github.event.release.prerelease && 'prerelease' || 'stable' }}
+      TAG: ${{ github.event.release.tag_name }}
+      REPOSITORY: ${{ github.repository }}
+    outputs:
+      tree: ${{ steps.release.outputs.tree }}
+      release: ${{ steps.release.outputs.release }}
+    steps:
+      # The release is immutable, and Verify verified every asset of it, so these are the files it
+      # verified. Each goes to the pool under its package's name, which apt-ftparchive reads from
+      # it.
+      - name: Download Packages
+        id: debs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          command -v apt-ftparchive > /dev/null \
+            || fail "The runner has no apt-ftparchive, which the apt-utils package provides."
+          tree="$(mktemp -d "$RUNNER_TEMP/apt-tree.XXXXXXXX")"
+          debs="$(mktemp -d "$RUNNER_TEMP/apt-debs.XXXXXXXX")"
+          gh release download "$TAG" --repo "$REPOSITORY" --pattern '*.deb' --dir "$debs" \
+            || fail "Couldn't download the .deb assets of $TAG."
+          shopt -s nullglob
+          for file in "$debs"/*.deb; do
+            name="${file##*/}"
+            package="$(dpkg-deb --field "$file" Package)"
+            [[ "$package" =~ ^[a-z0-9][a-z0-9.-]+$ ]] \
+              || fail "$name holds the package $package, which isn't lower case letters, digits and . -."
+            directory="pool/main/${package:0:1}/$package"
+            mkdir -p "$tree/$directory"
+            mv -- "$file" "$tree/$directory/$name"
+            echo "$directory/$name: $package $(dpkg-deb --field "$tree/$directory/$name" Version Architecture | tr '\n' ' ')"
+          done
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      # The new packages' entries, with Filename relative to the repository's root.
+      - name: Write Entries
+        id: entries
+        env:
+          TREE: ${{ steps.debs.outputs.tree }}
+        run: |
+          entries="$(mktemp "$RUNNER_TEMP/apt-entries.XXXXXXXX")"
+          (cd "$TREE" && apt-ftparchive packages pool) > "$entries"
+          echo "entries=$entries" >> "$GITHUB_OUTPUT"
+      # The suite's current Release names its architectures; each architecture's Packages holds the
+      # entries to keep. An entry of the same package, version and architecture as a new one is
+      # replaced, so a re-run adds nothing twice. Read over HTTPS with a query no cache has seen,
+      # so Cloudflare's cache can't serve an older index.
+      - name: Merge Index
+        uses: actions/github-script@v9.0.0
+        env:
+          TREE: ${{ steps.debs.outputs.tree }}
+          ENTRIES: ${{ steps.entries.outputs.entries }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const zlib = require('node:zlib');
+            const { APT_URL, SUITE, TREE, ENTRIES, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT } = process.env;
+            const fresh = `run=${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.${Date.now()}`;
+            const read = async (file) => {
+              const response = await fetch(`${APT_URL}/dists/${SUITE}/${file}?${fresh}`);
+              if (response.status === 404) return null;
+              if (!response.ok) throw new Error(`GET dists/${SUITE}/${file} failed with HTTP ${response.status}.`);
+              return response.text();
+            };
+            // Paragraphs of deb822 fields; a field's value is the text after the first colon.
+            const paragraphs = (text) => text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+            const field = (paragraph, name) =>
+              paragraph.match(new RegExp(`^${name}:[ \\t]*(.*)$`, 'm'))?.[1].trim() ?? '';
+            const key = (paragraph) => ['Package', 'Version', 'Architecture'].map((n) => field(paragraph, n)).join(' ');
+
+            const added = paragraphs(fs.readFileSync(ENTRIES, 'utf8'));
+            if (added.length === 0) {
+              core.setFailed('apt-ftparchive wrote no entries for the .deb assets.');
+              return;
+            }
+            const byArchitecture = new Map();
+            for (const entry of added) {
+              const architecture = field(entry, 'Architecture');
+              if (!/^[a-z0-9-]+$/.test(architecture) || architecture === 'all') {
+                core.setFailed(`${field(entry, 'Filename')} has the architecture ${architecture}, which the repository doesn't index.`);
+                return;
+              }
+              byArchitecture.set(architecture, [...(byArchitecture.get(architecture) ?? []), entry]);
+            }
+
+            const release = await read('Release');
+            const existing = release ? field(release, 'Architectures').split(/\s+/).filter(Boolean) : [];
+            core.info(release
+              ? `The suite ${SUITE} has the architectures ${existing.join(', ') || 'none'}.`
+              : `The suite ${SUITE} doesn't exist yet.`);
+            const architectures = [...new Set([...existing, ...byArchitecture.keys()])].sort();
+            for (const architecture of architectures) {
+              if (!/^[a-z0-9-]+$/.test(architecture)) {
+                core.setFailed(`The suite's Release names the architecture ${architecture}, which isn't one.`);
+                return;
+              }
+              const file = `main/binary-${architecture}/Packages`;
+              const current = await read(file);
+              if (current === null && existing.includes(architecture)) {
+                core.setFailed(`The suite's Release names ${architecture}, but dists/${SUITE}/${file} doesn't exist.`);
+                return;
+              }
+              const fresh = byArchitecture.get(architecture) ?? [];
+              const replaced = new Set(fresh.map(key));
+              const kept = paragraphs(current ?? '').filter((p) => !replaced.has(key(p)));
+              const text = [...kept, ...fresh].map((p) => `${p}\n`).join('\n');
+              const out = path.join(TREE, 'dists', SUITE, file);
+              fs.mkdirSync(path.dirname(out), { recursive: true });
+              fs.writeFileSync(out, text);
+              fs.writeFileSync(`${out}.gz`, zlib.gzipSync(text, { level: 9 }));
+              core.info(`${file}: kept ${kept.length}, added ${fresh.length}.`);
+            }
+            core.exportVariable('ARCHITECTURES', architectures.join(' '));
+      - name: Write Release
+        id: release
+        env:
+          TREE: ${{ steps.debs.outputs.tree }}
+        run: |
+          release="$(mktemp -d "$RUNNER_TEMP/apt-release.XXXXXXXX")"
+          (cd "$TREE/dists/$SUITE" && apt-ftparchive release \
+            -o APT::FTPArchive::Release::Origin=actions-fyi \
+            -o APT::FTPArchive::Release::Label=actions-fyi \
+            -o "APT::FTPArchive::Release::Suite=$SUITE" \
+            -o "APT::FTPArchive::Release::Codename=$SUITE" \
+            -o "APT::FTPArchive::Release::Architectures=$ARCHITECTURES" \
+            -o APT::FTPArchive::Release::Components=main \
+            -o "APT::FTPArchive::Release::Description=actions-fyi $SUITE packages" \
+            .) > "$release/Release"
+          cp -- "$release/Release" "$TREE/dists/$SUITE/Release"
+          cat "$release/Release"
+          {
+            echo "tree=apt-tree-$GITHUB_RUN_ATTEMPT"
+            echo "release=apt-release-$GITHUB_RUN_ATTEMPT"
+            echo "directory=$release"
+          } >> "$GITHUB_OUTPUT"
+      # The tree for Apt Publish, and Release alone for signing. The names carry the run attempt,
+      # since an artifact's name can't be uploaded twice in a run.
+      - name: Upload Tree
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.release.outputs.tree }}
+          path: ${{ steps.debs.outputs.tree }}
+          if-no-files-found: error
+      - name: Upload Release
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.release.outputs.release }}
+          path: ${{ steps.release.outputs.directory }}
+          if-no-files-found: error
+
+  sign-inrelease:
+    name: Sign InRelease
+    needs: apt-index
+    # What the sign job of _gpg-sign.yml declares; a called job can't get more.
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Request the OIDC token that OpenBao's release-signing role checks
+    # The sibling at this workflow's own tag, so the OIDC token names _gpg-sign.yml at a v* tag of
+    # this repository, which OpenBao's release-signing role requires.
+    uses: $/.github/workflows/_gpg-sign.yml
+    with:
+      artifact: ${{ needs.apt-index.outputs.release }}
+      format: clearsign
+      signatures: ${{ needs.apt-index.outputs.release }}-clearsigned
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+
+  sign-release:
+    name: Sign Release
+    needs: apt-index
+    # What the sign job of _gpg-sign.yml declares; a called job can't get more.
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Request the OIDC token that OpenBao's release-signing role checks
+    uses: $/.github/workflows/_gpg-sign.yml
+    with:
+      artifact: ${{ needs.apt-index.outputs.release }}
+      format: ascii-armor
+      signatures: ${{ needs.apt-index.outputs.release }}-detached
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+
+  apt-publish:
+    name: Apt Publish
+    needs: [apt-index, sign-inrelease, sign-release]
+    # Uploads files to R2; runs none of the release's code.
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
+    timeout-minutes: 15
+    # The caller's release environment, limited to v* tags, which OpenBao's apt-repo role
+    # requires. deployment: false uses it for its protection rules without recording a deployment.
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      id-token: write # Request the OIDC token that OpenBao's apt-repo role checks
+    # The deployment, as constants; see the header.
+    env:
+      OPENBAO_ADDRESS: https://secrets.actions.fyi
+      OPENBAO_JWT_AUDIENCE: https://secrets.actions.fyi
+      OPENBAO_AUTH_PATH: github-actions
+      OPENBAO_ROLE: apt-repo
+      OPENBAO_CREDENTIALS: cloudflare/creds/apt-repo
+      R2_BUCKET: actions-fyi-apt
+      SUITE: ${{ github.event.release.prerelease && 'prerelease' || 'stable' }}
+    steps:
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Tree
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.apt-index.outputs.tree }}
+          path: ${{ runner.temp }}/apt-tree
+      - name: Download InRelease
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.sign-inrelease.outputs.signatures }}
+          path: ${{ runner.temp }}/apt-clearsigned
+      - name: Download Release.gpg
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.sign-release.outputs.signatures }}
+          path: ${{ runner.temp }}/apt-detached
+      # _gpg-sign.yml verified both signatures against the pinned release key before uploading
+      # them; this only puts each where apt reads it.
+      - name: Place Signatures
+        env:
+          TREE: ${{ runner.temp }}/apt-tree
+          CLEARSIGNED: ${{ runner.temp }}/apt-clearsigned
+          DETACHED: ${{ runner.temp }}/apt-detached
+        run: |
+          for file in "$CLEARSIGNED/Release.asc" "$DETACHED/Release.asc"; do
+            if [[ ! -f "$file" || -L "$file" ]]; then
+              echo "::error::The signatures artifact doesn't hold Release.asc."
+              exit 1
+            fi
+          done
+          cp -- "$CLEARSIGNED/Release.asc" "$TREE/dists/$SUITE/InRelease"
+          cp -- "$DETACHED/Release.asc" "$TREE/dists/$SUITE/Release.gpg"
+      # Logs in with the job's OIDC token, reads R2 credentials and uploads, all in one step, so
+      # neither the OpenBao token nor the credentials leave this script. Uploads sign requests with
+      # AWS Signature Version 4, which R2's S3 API takes, over the bytes' SHA-256, so R2 rejects a
+      # body that changed on the way. A new R2 credential can take some seconds to work, so a
+      # refused upload is tried again.
+      - name: Upload Repository
+        uses: actions/github-script@v9.0.0
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          TREE: ${{ runner.temp }}/apt-tree
+        with:
+          script: |
+            const crypto = require('node:crypto');
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const env = process.env;
+            for (const name of ['CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET']) {
+              if (env[name] && !/^[A-Za-z0-9._-]+$/.test(env[name])) {
+                core.setFailed(`The secret ${name} may only hold letters, digits, '.', '_' and '-'.`);
+                return;
+              }
+            }
+            const access = env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET
+              ? { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET }
+              : {};
+            let token = '';
+            const bao = async (method, route, body) => {
+              const response = await fetch(`${env.OPENBAO_ADDRESS}/v1/${route}`, {
+                method,
+                headers: { ...access, ...(token && { 'X-Vault-Token': token }), 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body),
+              });
+              const text = await response.text();
+              // OpenBao's own errors say what failed; Access answers with a page, which isn't printed.
+              let data = {};
+              try { data = text ? JSON.parse(text) : {}; } catch {}
+              if (!response.ok) {
+                for (const error of data.errors ?? []) core.info(`OpenBao: ${error}`);
+                throw new Error(`${method} ${route} failed with HTTP ${response.status}.`);
+              }
+              return data;
+            };
+
+            // Every file of the tree, packages first, then the index, InRelease last.
+            const files = fs.readdirSync(env.TREE, { recursive: true, withFileTypes: true })
+              .filter((entry) => entry.isFile())
+              .map((entry) => path.relative(env.TREE, path.join(entry.parentPath, entry.name)).split(path.sep).join('/'));
+            const rank = (file) => file.startsWith('pool/') ? 0
+              : file.endsWith('/Release') ? 2 : file.endsWith('/Release.gpg') ? 3 : file.endsWith('/InRelease') ? 4 : 1;
+            files.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+            for (const file of files) {
+              if (!/^(pool\/main\/[a-z0-9]\/[a-z0-9][a-z0-9.-]+\/[A-Za-z0-9][A-Za-z0-9._-]*\.deb|dists\/(stable|prerelease)\/[A-Za-z0-9._\/-]+)$/.test(file) || file.includes('..')) {
+                core.setFailed(`The tree holds ${file}, which isn't a file of the apt repository.`);
+                return;
+              }
+            }
+            if (rank(files.at(-1)) !== 4) {
+              core.setFailed('The tree holds no InRelease.');
+              return;
+            }
+
+            const jwt = await core.getIDToken(env.OPENBAO_JWT_AUDIENCE);
+            let credentials;
+            try {
+              const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role: env.OPENBAO_ROLE, jwt });
+              token = login.auth.client_token;
+              core.setSecret(token);
+              ({ data: credentials } = await bao('GET', env.OPENBAO_CREDENTIALS));
+            } catch (error) {
+              core.setFailed(Object.keys(access).length === 0
+                ? `Getting R2 credentials from OpenBao failed, and no Cloudflare Access service token was passed: ${error.message}`
+                : `Getting R2 credentials from OpenBao failed: ${error.message}`);
+              return;
+            } finally {
+              if (token) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+            }
+            const { r2_access_key_id: id, r2_secret_access_key: secret, r2_endpoint: endpoint } = credentials ?? {};
+            if (!id || !secret || !/^https:\/\/[a-z0-9]+\.r2\.cloudflarestorage\.com$/.test(endpoint ?? '')) {
+              core.setFailed(`${env.OPENBAO_CREDENTIALS} returned no R2 access key, secret and endpoint.`);
+              return;
+            }
+            core.setSecret(secret);
+
+            const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
+            const hmac = (key, data) => crypto.createHmac('sha256', key).update(data).digest();
+            const put = async (file) => {
+              const body = fs.readFileSync(path.join(env.TREE, file));
+              const url = new URL(`${endpoint}/${env.R2_BUCKET}/${file}`);
+              const time = new Date().toISOString().replace(/[-:]|\.\d{3}/g, '');
+              const day = time.slice(0, 8);
+              const hash = sha256(body);
+              const headers = {
+                'cache-control': file.startsWith('pool/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+                'content-type': file.endsWith('.deb') ? 'application/vnd.debian.binary-package'
+                  : file.endsWith('.gz') ? 'application/gzip' : 'text/plain; charset=utf-8',
+                host: url.host,
+                'x-amz-content-sha256': hash,
+                'x-amz-date': time,
+              };
+              const names = Object.keys(headers).sort();
+              const request = ['PUT', url.pathname, '', ...names.map((name) => `${name}:${headers[name]}`), '', names.join(';'), hash].join('\n');
+              const scope = `${day}/auto/s3/aws4_request`;
+              const signing = ['aws4_request', 's3', 'auto', day].reduceRight((key, part) => hmac(key, part), `AWS4${secret}`);
+              const signature = crypto.createHmac('sha256', signing)
+                .update(['AWS4-HMAC-SHA256', time, scope, sha256(request)].join('\n')).digest('hex');
+              const { host, ...sent } = headers;
+              sent.authorization = `AWS4-HMAC-SHA256 Credential=${id}/${scope}, SignedHeaders=${names.join(';')}, Signature=${signature}`;
+              return fetch(url, { method: 'PUT', headers: sent, body });
+            };
+            for (const file of files) {
+              for (let attempt = 1; ; attempt++) {
+                const response = await put(file);
+                if (response.ok) break;
+                const retry = [401, 403].includes(response.status) || response.status >= 500;
+                if (!retry || attempt === 6) {
+                  core.setFailed(`Uploading ${file} failed with HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
+                  return;
+                }
+                await response.text();
+                core.info(`Uploading ${file} failed with HTTP ${response.status}, attempt ${attempt} of 6; trying again.`);
+                await new Promise((resolve) => setTimeout(resolve, attempt * 5000));
+              }
+              core.info(`Uploaded ${file}`);
+            }
+            core.notice(`Published ${files.filter((file) => file.startsWith('pool/')).length} package(s) to the ${env.SUITE} suite of https://apt.actions.fyi.`);
