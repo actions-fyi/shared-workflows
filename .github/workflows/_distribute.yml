@@ -68,7 +68,9 @@ name: Distribute
 # URL are constants in the jobs' env, not inputs: a caller that could set the address and the
 # audience would receive an OIDC token the real role accepts. OpenBao's apt-repo role accepts only
 # this file at a v* tag of this repository, in the caller's release environment, on a v* tag, and
-# its policy reads only the credentials of that bucket.
+# its policy reads only the credentials of that bucket. Apt Publish's Check Environment, and the
+# signing jobs' in _gpg-sign.yml, stop unless the tag rule v* is that environment's only deployment
+# rule and it has required reviewers, which exist on public repositories only on the org's plan.
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
@@ -550,6 +552,40 @@ jobs:
       R2_BUCKET: actions-fyi-apt
       SUITE: ${{ github.event.release.prerelease && 'prerelease' || 'stable' }}
     steps:
+      # OpenBao's role trusts the release environment to hold the run back for a person and to
+      # admit only release tags, but the caller's admins set it up. Reads it through the API before
+      # the OIDC token is requested, and stops unless only the tag pattern v* may deploy to it and
+      # it has required reviewers. A public repository's environment needs no permission to read.
+      - name: Check Environment
+        uses: actions/github-script@v9.0.0
+        env:
+          ENVIRONMENT: release
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const environment_name = process.env.ENVIRONMENT;
+            let environment;
+            try {
+              ({ data: environment } = await github.rest.repos.getEnvironment({ owner, repo, environment_name }));
+            } catch (error) {
+              core.setFailed(`Reading the environment ${environment_name} of ${owner}/${repo} failed: ${error.message}`);
+              return;
+            }
+            const problems = [];
+            if (environment.deployment_branch_policy?.custom_branch_policies !== true) {
+              problems.push('Deployment branches and tags must be "Selected branches and tags", with only the tag rule v*.');
+            } else {
+              const rules = (await github.paginate(github.rest.repos.listDeploymentBranchPolicies, { owner, repo, environment_name, per_page: 100 }))
+                .map((rule) => `${rule.type ?? 'branch'} ${rule.name}`);
+              if (rules.length !== 1 || rules[0] !== 'tag v*') {
+                problems.push(`Its deployment rules are "${rules.join('", "') || 'none'}"; the only rule must be the tag rule v*.`);
+              }
+            }
+            const reviewers = environment.protection_rules?.find((rule) => rule.type === 'required_reviewers')?.reviewers ?? [];
+            if (reviewers.length === 0) problems.push('It must have required reviewers.');
+            if (problems.length > 0) {
+              core.setFailed(`The environment ${environment_name} of ${owner}/${repo} isn't set up for releases. ${problems.join(' ')}`);
+            }
       # From this run, with the runtime token: no permission is needed.
       - name: Download Tree
         uses: actions/download-artifact@v8.0.2
