@@ -26,16 +26,16 @@ name: Release
 #   (zip on Windows, tar.gz elsewhere) with the repository's LICENSE and README files, writes a
 #   CycloneDX SBOM of the binary, and attaches the archive with the attach action, which attests its
 #   provenance and the SBOM. A library module has no command, so it gets no such job.
-# - Image, when the custom property go-release-image is true: builds the image-package input with
+# - Image, when the custom property go-release-features holds image: builds the image-package input with
 #   ko for the linux platforms, pushes it by digest only, without a tag, attests it in the
 #   registry, and attaches a text file with the image's reference and digest, which
 #   _distribute.yml tags once the release is published. Nothing can pull the image by a version
 #   before then.
-# - Deb, when the custom property go-release-deb is true: calls _deb.yml, the sibling at this
+# - Deb, when the custom property go-release-features holds deb: calls _deb.yml, the sibling at this
 #   workflow's own tag, which builds the commands for each linux platform, packs them into a .deb
 #   with nfpm as the repository's packaging/nfpm.yaml says, and attaches it. _deb.yml attests the
 #   .deb itself, since it builds it, so _distribute.yml verifies a .deb against _deb.yml.
-# - Checksums, Sign and Signature, when the custom property go-release-sign is true, after the
+# - Checksums, Sign and Signature, when the custom property go-release-features holds sign, after the
 #   binaries, the image and the packages: Checksums downloads the draft's assets, writes their SHA-256 sums in
 #   sha256sum's format as <repository>_<version>_SHA256SUMS, and attaches that file; Sign calls
 #   _gpg-sign.yml, the sibling at this workflow's own tag, which signs it with the org's release
@@ -67,13 +67,16 @@ name: Release
 #     ARM GOOS/arm/v5, v6 or v7, which sets GOARM, as OCI names the platform: the binaries'
 #     platforms, and, of those, the linux ones are the image's. Without any, no binaries are built,
 #     and the image is built for linux/amd64 and linux/arm64.
-#   - go-release-image, true or false: whether to build the image.
-#   - go-release-deb, true or false: whether to package the commands as a .deb for each linux
-#     platform of go-release-platforms, or for linux/amd64 and linux/arm64 without any. The
-#     repository's nfpm config is packaging/nfpm.yaml; see _deb.yml for what it must hold.
-#   - go-release-sign, true or false: whether to sign the release's checksums. The repository
-#     needs a release environment that admits only v* tags, which OpenBao's release-signing role
-#     requires; see _gpg-sign.yml.
+#   - go-release-features, a multi select of what a release does beyond the binaries:
+#     - image: build the image.
+#     - deb: package the commands as a .deb for each linux platform of go-release-platforms, or
+#       for linux/amd64 and linux/arm64 without any. The repository's nfpm config is
+#       packaging/nfpm.yaml; see _deb.yml for what it must hold.
+#     - sign: sign the release's checksums. The repository needs a release environment that
+#       admits only v* tags and has required reviewers; see _gpg-sign.yml.
+#     - apt: add the .deb packages to the org's apt repository once the release is published;
+#       _distribute.yml does that. It needs deb, so Read Properties fails a release that selects
+#       apt without deb, and the same release environment as sign.
 # - Repository variables, for free-form values, which the template passes in:
 #   - GO_RELEASE_COMMANDS, the commands input: the packages to ship as binaries, as directories of
 #     the root module such as ./cmd/app, separated by spaces. Without it, every package main of
@@ -145,7 +148,7 @@ on:
       image-package:
         description: >-
           The package of the root module the image is built from, as a directory such as
-          ./cmd/server, when the custom property go-release-image is true. Empty for the root
+          ./cmd/server, when the custom property go-release-features holds image. Empty for the root
           package.
         type: string
         required: false
@@ -284,16 +287,28 @@ jobs:
               fail "The custom property go-release-platforms holds $platform; only arm takes a version."
             fi
           done < <(jq -r '.[]' <<< "$platforms")
-          image="$(jq -r '(.["go-release-image"] // false) | tostring' <<< "$PROPERTIES")"
-          [[ "$image" == true ]] || image=false
+          features="$(jq -c '(.["go-release-features"] // [])
+            | if type == "array" then . elif type == "string" then [.] else [] end' <<< "$PROPERTIES")"
+          while IFS= read -r feature; do
+            [[ "$feature" =~ ^(image|deb|sign|apt)$ ]] \
+              || fail "The custom property go-release-features holds $feature, which isn't image, deb, sign or apt."
+          done < <(jq -r '.[]' <<< "$features")
+          has() { jq -e --arg feature "$1" 'index($feature) != null' <<< "$features" > /dev/null; }
+          image=false
+          has image && image=true
           image_platforms="$(jq -r '[.[] | select(startswith("linux/"))] | join(",")' <<< "$platforms")"
           if [[ "$image" == true && -z "$image_platforms" ]]; then
             image_platforms=linux/amd64,linux/arm64
           fi
-          sign="$(jq -r '(.["go-release-sign"] // false) | tostring' <<< "$PROPERTIES")"
-          [[ "$sign" == true ]] || sign=false
-          deb="$(jq -r '(.["go-release-deb"] // false) | tostring' <<< "$PROPERTIES")"
-          [[ "$deb" == true ]] || deb=false
+          sign=false
+          has sign && sign=true
+          deb=false
+          has deb && deb=true
+          # The apt repository takes the release's .deb packages; without them, publishing the
+          # release would add nothing to it.
+          if has apt && [[ "$deb" != true ]]; then
+            fail "The custom property go-release-features holds apt but not deb. The apt repository takes the release's .deb packages, so select deb as well."
+          fi
           deb_platforms='[]'
           if [[ "$deb" == true ]]; then
             deb_platforms="$(jq -c '[.[] | select(startswith("linux/"))]
@@ -371,7 +386,7 @@ jobs:
           fi
           if (( ${#selected[@]} == 0 )); then
             [[ "$DEB" != true ]] \
-              || fail "The custom property go-release-deb is true, but the root module has no command to package."
+              || fail "The custom property go-release-features holds deb, but the root module has no command to package."
             echo "binaries=[]" >> "$GITHUB_OUTPUT"
             echo "::notice::The root module has no command to ship, so no binaries are built."
             exit 0

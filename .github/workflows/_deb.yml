@@ -2,8 +2,8 @@ name: Package
 # A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
 # releases it under immutable tags, and builds a release's Debian packages: the caller is the
 # release workflow of the repository's language, _go-release.yml for Go, which calls it on the push
-# of a v* tag when the repository's custom property go-release-deb is true. It runs as part of the
-# caller's run, in the released repository's context.
+# of a v* tag when the repository's custom property go-release-features holds deb. It runs as part
+# of the caller's run, in the released repository's context.
 #
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #
