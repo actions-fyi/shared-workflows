@@ -207,14 +207,14 @@ env:
   # renovate: datasource=go depName=github.com/golangci/golangci-lint/v2
   GOLANGCI_LINT_VERSION: v2.16.0
   # renovate: datasource=go depName=golang.org/x/vuln
-  GOVULNCHECK_VERSION: v1.10.0
+  GOVULNCHECK_VERSION: v1.11.0
   # Converts the coverage profile to Cobertura XML for GitHub Code Quality.
   # renovate: datasource=go depName=github.com/boumenot/gocover-cobertura
   GOCOVER_COBERTURA_VERSION: v1.5.0
   # The apidiff the api job's apilevel is built with. golang.org/x/exp has no releases, so this is a
   # pseudo-version of a commit.
   # renovate: datasource=go depName=golang.org/x/exp
-  APIDIFF_VERSION: v0.0.0-20261206190424-7640f1e0f9bf
+  APIDIFF_VERSION: v0.0.0-20261210151726-b1bff2ab1152
 
 defaults:
   run:
