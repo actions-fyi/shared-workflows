@@ -97,7 +97,7 @@ permissions: {}
 env:
   # Packs the .deb.
   # renovate: datasource=go depName=github.com/goreleaser/nfpm/v2
-  NFPM_VERSION: v2.49.1
+  NFPM_VERSION: v2.49.2
 
 defaults:
   run:
