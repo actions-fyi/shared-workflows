@@ -63,3 +63,12 @@ consumers:
       - release-id
       - token
     reads: []
+  - from: .github/workflows/_go-release.yml
+    job: windows
+    step: '#6'
+    passes:
+      - path
+      - release-id
+      - sbom
+      - token
+    reads: []
