@@ -223,7 +223,6 @@ jobs:
       windows: ${{ steps.commands.outputs.windows }}
       image: ${{ steps.properties.outputs.image }}
       sign: ${{ steps.properties.outputs.sign }}
-      authenticode: ${{ steps.properties.outputs.authenticode }}
       image-platforms: ${{ steps.properties.outputs.image-platforms }}
       deb: ${{ steps.properties.outputs.deb }}
       deb-platforms: ${{ steps.properties.outputs.deb-platforms }}
