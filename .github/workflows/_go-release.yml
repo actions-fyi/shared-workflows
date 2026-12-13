@@ -26,6 +26,12 @@ name: Release
 #   (zip on Windows, tar.gz elsewhere) with the repository's LICENSE and README files, writes a
 #   CycloneDX SBOM of the binary, and attaches the archive with the attach action, which attests its
 #   provenance and the SBOM. A library module has no command, so it gets no such job.
+# - Authenticode and Windows, when the custom property go-release-features holds authenticode:
+#   Binaries builds each Windows binary and writes its SBOM, but hands the executable on as an
+#   artifact instead of packing it; Authenticode calls _authenticode.yml, the sibling at this
+#   workflow's own tag, which signs the executables with the org's Certum code signing
+#   certificate and verifies the signatures; Windows packs each signed executable as Binaries packs
+#   the other archives, and attaches it with its SBOM.
 # - Image, when the custom property go-release-features holds image: builds the image-package input with
 #   ko for the linux platforms, pushes it by digest only, without a tag, attests it in the
 #   registry, and attaches a text file with the image's reference and digest, which
@@ -36,7 +42,7 @@ name: Release
 #   with nfpm as the repository's packaging/nfpm.yaml says, and attaches it. _deb.yml attests the
 #   .deb itself, since it builds it, so _distribute.yml verifies a .deb against _deb.yml.
 # - Checksums, Sign and Signature, when the custom property go-release-features holds sign, after the
-#   binaries, the image and the packages: Checksums downloads the draft's assets, writes their SHA-256 sums in
+#   binaries, the signed Windows binaries, the image and the packages: Checksums downloads the draft's assets, writes their SHA-256 sums in
 #   sha256sum's format as <repository>_<version>_SHA256SUMS, and attaches that file; Sign calls
 #   _gpg-sign.yml, the sibling at this workflow's own tag, which signs it with the org's release
 #   key in OpenBao; Signature attaches the detached, armored signature as
@@ -47,10 +53,13 @@ name: Release
 #
 # What a job builds, it also attests and uploads: no release asset is handed between jobs as a
 # workflow artifact, so every attestation names the job that built its subject. A re-run of a
-# failed job builds again and replaces the assets its first attempt uploaded. The one exception is
-# the signature: OpenBao makes it in _gpg-sign.yml's job, which verifies it against the pinned
-# release key before handing it back as an artifact, and Signature attests and attaches it. The
-# signature proves itself with gpg; the attestation is what lets _distribute.yml accept it.
+# failed job builds again and replaces the assets its first attempt uploaded. The exceptions are
+# the signatures. OpenBao makes the checksums' in _gpg-sign.yml's job, which verifies it against
+# the pinned release key before handing it back as an artifact, and Signature attests and attaches
+# it. The signature proves itself with gpg; the attestation is what lets _distribute.yml accept it.
+# A signed Windows executable comes back from _authenticode.yml's job, which verified its
+# signature, and Windows packs, attests and attaches it; Authenticode proves the executable's
+# signer, the attestation the archive's.
 #
 # Builds are reproducible from the tag: -trimpath, CGO_ENABLED=0, and SOURCE_DATE_EPOCH from the
 # commit's time, which also dates the archives' entries. -ldflags stamp main.version with the tag
@@ -77,6 +86,9 @@ name: Release
 #     - apt: add the .deb packages to the org's apt repository once the release is published;
 #       _distribute.yml does that. It needs deb, so Read Properties fails a release that selects
 #       apt without deb, and the same release environment as sign.
+#     - authenticode: sign the Windows executables with the org's Certum certificate before they
+#       are packed. It needs a windows platform in go-release-platforms, so Read Properties fails
+#       a release without one, and the same release environment as sign; see _authenticode.yml.
 # - Repository variables, for free-form values, which the template passes in:
 #   - GO_RELEASE_COMMANDS, the commands input: the packages to ship as binaries, as directories of
 #     the root module such as ./cmd/app, separated by spaces. Without it, every package main of
@@ -90,8 +102,8 @@ name: Release
 #   account's rate limit rather than the runner address's. Without either, it pulls anonymously.
 #   Nothing here writes to Docker Hub.
 # - The org's secrets CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET, the Cloudflare Access
-#   service token in front of OpenBao, which the template passes in: only Sign sends them, to
-#   OpenBao. Without them, signing fails wherever Access guards OpenBao.
+#   service token in front of OpenBao, which the template passes in: only Sign and Authenticode
+#   send them, to OpenBao. Without them, signing fails wherever Access guards OpenBao.
 #
 # Names:
 # - A binary is named after its package, as go build names it: the last element of the import
@@ -126,6 +138,8 @@ name: Release
 # - DOCKERHUB_TOKEN, read-only, logs in to Docker Hub for ko's base image.
 # - Sign's OIDC token logs in to OpenBao, whose release-signing role accepts only _gpg-sign.yml at
 #   a v* tag of this repository, in the caller's release environment, on a v* tag.
+# - Authenticode's OIDC token logs in to OpenBao the same way, whose authenticode-signing role
+#   accepts only _authenticode.yml, for the SimplySign code.
 # The jobs run the repository's code at the tag, which only release managers can push: a tag
 # ruleset on v* must restrict who creates them, and forbid updating and deleting them.
 #
@@ -206,8 +220,10 @@ jobs:
       version: ${{ steps.tag.outputs.version }}
       epoch: ${{ steps.tag.outputs.epoch }}
       binaries: ${{ steps.commands.outputs.binaries }}
+      windows: ${{ steps.commands.outputs.windows }}
       image: ${{ steps.properties.outputs.image }}
       sign: ${{ steps.properties.outputs.sign }}
+      authenticode: ${{ steps.properties.outputs.authenticode }}
       image-platforms: ${{ steps.properties.outputs.image-platforms }}
       deb: ${{ steps.properties.outputs.deb }}
       deb-platforms: ${{ steps.properties.outputs.deb-platforms }}
@@ -290,8 +306,8 @@ jobs:
           features="$(jq -c '(.["go-release-features"] // [])
             | if type == "array" then . elif type == "string" then [.] else [] end' <<< "$PROPERTIES")"
           while IFS= read -r feature; do
-            [[ "$feature" =~ ^(image|deb|sign|apt)$ ]] \
-              || fail "The custom property go-release-features holds $feature, which isn't image, deb, sign or apt."
+            [[ "$feature" =~ ^(image|deb|sign|apt|authenticode)$ ]] \
+              || fail "The custom property go-release-features holds $feature, which isn't image, deb, sign, apt or authenticode."
           done < <(jq -r '.[]' <<< "$features")
           has() { jq -e --arg feature "$1" 'index($feature) != null' <<< "$features" > /dev/null; }
           image=false
@@ -309,6 +325,12 @@ jobs:
           if has apt && [[ "$deb" != true ]]; then
             fail "The custom property go-release-features holds apt but not deb. The apt repository takes the release's .deb packages, so select deb as well."
           fi
+          authenticode=false
+          has authenticode && authenticode=true
+          # Authenticode signs the Windows binaries; without any, it would sign nothing.
+          if [[ "$authenticode" == true ]] && ! jq -e 'any(.[]; startswith("windows/"))' <<< "$platforms" > /dev/null; then
+            fail "The custom property go-release-features holds authenticode, but go-release-platforms holds no windows platform to sign binaries for."
+          fi
           deb_platforms='[]'
           if [[ "$deb" == true ]]; then
             deb_platforms="$(jq -c '[.[] | select(startswith("linux/"))]
@@ -319,10 +341,11 @@ jobs:
             echo "image=$image"
             echo "image-platforms=$image_platforms"
             echo "sign=$sign"
+            echo "authenticode=$authenticode"
             echo "deb=$deb"
             echo "deb-platforms=$deb_platforms"
           } >> "$GITHUB_OUTPUT"
-          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}. Deb: $deb$([[ "$deb" == true ]] && jq -r '" for " + join(", ")' <<< "$deb_platforms"). Sign: $sign."
+          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}. Deb: $deb$([[ "$deb" == true ]] && jq -r '" for " + join(", ")' <<< "$deb_platforms"). Sign: $sign. Authenticode: $authenticode."
       - name: Set up Go
         if: steps.properties.outputs.platforms != '[]' || steps.properties.outputs.deb == 'true'
         uses: actions/setup-go@v7.1.0
@@ -337,6 +360,7 @@ jobs:
           COMMANDS: ${{ inputs.commands }}
           PLATFORMS: ${{ steps.properties.outputs.platforms }}
           DEB: ${{ steps.properties.outputs.deb }}
+          AUTHENTICODE: ${{ steps.properties.outputs.authenticode }}
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           fail() {
@@ -345,6 +369,7 @@ jobs:
           }
           if [[ "$PLATFORMS" == '[]' && "$DEB" != true ]]; then
             echo "binaries=[]" >> "$GITHUB_OUTPUT"
+            echo "windows=[]" >> "$GITHUB_OUTPUT"
             echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built."
             exit 0
           fi
@@ -388,6 +413,7 @@ jobs:
             [[ "$DEB" != true ]] \
               || fail "The custom property go-release-features holds deb, but the root module has no command to package."
             echo "binaries=[]" >> "$GITHUB_OUTPUT"
+            echo "windows=[]" >> "$GITHUB_OUTPUT"
             echo "::notice::The root module has no command to ship, so no binaries are built."
             exit 0
           fi
@@ -409,16 +435,21 @@ jobs:
               || fail "The commands ${names[$binary]} and $command would both be named $binary; name the ones to ship in the variable GO_RELEASE_COMMANDS."
             names[$binary]="$command"
             binaries="$(jq -c --arg package "$command" --arg binary "$binary" --arg version "$VERSION" \
-              --argjson platforms "$PLATFORMS" '. + [$platforms[] | . as $platform
+              --argjson platforms "$PLATFORMS" --argjson authenticode "$AUTHENTICODE" '. + [$platforms[] | . as $platform
                 | split("/") as [$goos, $goarch, $variant] | ($variant // "") as $variant
+                | "\($binary)_\($version)_\($goos)_\($goarch)\($variant)" as $stem
                 | {name: "\($binary) (\($platform))", package: $package, binary: $binary,
-                   goos: $goos, goarch: $goarch, goarm: ($variant | ltrimstr("v")),
-                   archive: "\($binary)_\($version)_\($goos)_\($goarch)\($variant).\(if $goos == "windows" then "zip" else "tar.gz" end)"}]' \
+                   goos: $goos, goarch: $goarch, goarm: ($variant | ltrimstr("v")), stem: $stem,
+                   archive: "\($stem).\(if $goos == "windows" then "zip" else "tar.gz" end)",
+                   signed: ($authenticode and $goos == "windows")}]' \
               <<< "$binaries")"
           done
           # For the .deb's build, which packs every command, for its own platforms.
-          echo "commands=$(printf '%s\n' "${selected[@]}" | sort | paste -sd ' ')" >> "$GITHUB_OUTPUT"
-          echo "binaries=$binaries" >> "$GITHUB_OUTPUT"
+          {
+            echo "commands=$(printf '%s\n' "${selected[@]}" | sort | paste -sd ' ')"
+            echo "binaries=$binaries"
+            echo "windows=$(jq -c '[.[] | select(.signed)]' <<< "$binaries")"
+          } >> "$GITHUB_OUTPUT"
           if [[ "$PLATFORMS" == '[]' ]]; then
             echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built; the .deb packs ${selected[*]}."
           else
@@ -480,6 +511,8 @@ jobs:
           PACKAGE: ${{ matrix.package }}
           BINARY: ${{ matrix.binary }}
           ARCHIVE: ${{ matrix.archive }}
+          STEM: ${{ matrix.stem }}
+          SIGNED: ${{ matrix.signed }}
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           # Empty, and so unset, except for 32-bit ARM.
@@ -501,22 +534,34 @@ jobs:
           go build -trimpath -ldflags "-s -w -X main.version=$TAG -X main.commit=$commit" \
             -o "$stage/$executable" "$PACKAGE" \
             || fail "go build of $PACKAGE for $GOOS/$GOARCH${GOARM:+/v$GOARM} failed."
-          for file in LICENSE* LICENCE* COPYING* NOTICE* README*; do
-            [[ -f "$file" && ! -L "$file" ]] && cp -- "$file" "$stage/"
-          done
-          touch -h -d "@$SOURCE_DATE_EPOCH" "$stage"/*
-          if [[ "$ARCHIVE" == *.zip ]]; then
-            (cd "$stage" && find . -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort \
-              | TZ=UTC zip -q -X -D "$OUTPUT/$ARCHIVE" -@)
+          if [[ "$SIGNED" == true ]]; then
+            # For Authenticode, which signs the executable before Windows packs it: the executable
+            # alone, under its archive's name, so the executables of several platforms don't meet.
+            unsigned="$RUNNER_TEMP/go-release-unsigned"
+            mkdir -p "$unsigned/$STEM"
+            cp -- "$stage/$executable" "$unsigned/$STEM/"
+            echo "unsigned=$unsigned" >> "$GITHUB_OUTPUT"
           else
-            tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
-              --format=gnu -C "$stage" -cf - . | gzip -9 -n > "$OUTPUT/$ARCHIVE"
+            for file in LICENSE* LICENCE* COPYING* NOTICE* README*; do
+              [[ -f "$file" && ! -L "$file" ]] && cp -- "$file" "$stage/"
+            done
+            touch -h -d "@$SOURCE_DATE_EPOCH" "$stage"/*
+            if [[ "$ARCHIVE" == *.zip ]]; then
+              (cd "$stage" && find . -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort \
+                | TZ=UTC zip -q -X -D "$OUTPUT/$ARCHIVE" -@)
+            else
+              tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+                --format=gnu -C "$stage" -cf - . | gzip -9 -n > "$OUTPUT/$ARCHIVE"
+            fi
+            echo "archive=$OUTPUT/$ARCHIVE" >> "$GITHUB_OUTPUT"
+            sha256sum "$OUTPUT/$ARCHIVE"
           fi
           # The SBOM of the binary, from the build information go build embeds in it: exactly the
           # modules linked for this platform. Its bin mode reads no git repository, which its app
           # mode does, and can't in a repository of SHA-256 object IDs. actions/attest takes a
           # CycloneDX SBOM only with a serial number, which cyclonedx-gomod would draw at random: a
-          # UUIDv8 from the executable's SHA-256 keeps the SBOM reproducible.
+          # UUIDv8 from the executable's SHA-256 keeps the SBOM reproducible. A signed executable's
+          # SBOM is the unsigned one's: signing adds a signature, not a module.
           hash="$(sha256sum "$stage/$executable" | cut -c1-32)"
           variant="$(printf '%x' $(( (16#${hash:16:1} & 3) | 8 )))"
           serial="${hash:0:8}-${hash:8:4}-8${hash:13:3}-$variant${hash:17:3}-${hash:20:12}"
@@ -526,8 +571,119 @@ jobs:
           jq -e '.bomFormat == "CycloneDX" and (.specVersion | type) == "string"
             and (.serialNumber | type) == "string"' "$OUTPUT/$ARCHIVE.cdx.json" > /dev/null \
             || fail "cyclonedx-gomod's SBOM of $PACKAGE lacks a format, a spec version or a serial number."
-          echo "archive=$OUTPUT/$ARCHIVE" >> "$GITHUB_OUTPUT"
           echo "sbom=$OUTPUT/$ARCHIVE.cdx.json" >> "$GITHUB_OUTPUT"
+      - name: Get Release Token
+        id: sts
+        if: ${{ !matrix.signed }}
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      - name: Attach Archive
+        if: ${{ !matrix.signed }}
+        uses: $/.github/actions/attach
+        with:
+          path: ${{ steps.build.outputs.archive }}
+          sbom: ${{ steps.build.outputs.sbom }}
+          release-id: ${{ needs.tag.outputs.release-id }}
+          token: ${{ steps.sts.outputs.token }}
+      # For Authenticode, then Windows, which packs and attaches the signed executable. overwrite:
+      # a re-run of a failed attempt uploads under the same names.
+      - name: Upload Executable
+        if: matrix.signed
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: go-release-unsigned-${{ matrix.stem }}
+          path: ${{ steps.build.outputs.unsigned }}
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload SBOM
+        if: matrix.signed
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: go-release-sbom-${{ matrix.stem }}
+          path: ${{ steps.build.outputs.sbom }}
+          if-no-files-found: error
+          overwrite: true
+
+  authenticode:
+    name: Authenticode
+    needs: [tag, binaries]
+    if: needs.tag.outputs.windows != '[]'
+    # What the sign job of _authenticode.yml declares; a called job can't get more.
+    permissions:
+      id-token: write # Request the OIDC token that OpenBao's authenticode-signing role checks
+    # The sibling at this workflow's own tag, so the OIDC token names _authenticode.yml at a v* tag
+    # of this repository, which OpenBao's authenticode-signing role requires.
+    uses: $/.github/workflows/_authenticode.yml
+    with:
+      pattern: go-release-unsigned-*
+      signed: go-release-signed
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+
+  windows:
+    name: ${{ matrix.name }}, signed
+    needs: [tag, authenticode]
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read # Check the repository out, for its LICENSE and README files
+      id-token: write # Sign the attestations, and exchange for the Octo STS token that uploads
+      attestations: write # Store the attestations
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.tag.outputs.windows) }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Signed Executable
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.authenticode.outputs.signed }}
+          path: ${{ runner.temp }}/go-release-signed
+      - name: Download SBOM
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: go-release-sbom-${{ matrix.stem }}
+          path: ${{ runner.temp }}/go-release-sbom
+      # As Binaries packs every other archive, with the executable _authenticode.yml signed and
+      # verified.
+      - name: Pack Archive
+        id: pack
+        env:
+          BINARY: ${{ matrix.binary }}
+          ARCHIVE: ${{ matrix.archive }}
+          STEM: ${{ matrix.stem }}
+          SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
+          SIGNED: ${{ runner.temp }}/go-release-signed
+          SBOM: ${{ runner.temp }}/go-release-sbom/${{ matrix.archive }}.cdx.json
+          OUTPUT: ${{ runner.temp }}/release
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          executable="$SIGNED/$STEM/$BINARY.exe"
+          [[ -f "$executable" && ! -L "$executable" ]] || fail "The signed files hold no $STEM/$BINARY.exe."
+          [[ -f "$SBOM" ]] || fail "The SBOM of $ARCHIVE is missing."
+          mkdir -p "$OUTPUT"
+          stage="$(mktemp -d)"
+          cp -- "$executable" "$stage/"
+          for file in LICENSE* LICENCE* COPYING* NOTICE* README*; do
+            [[ -f "$file" && ! -L "$file" ]] && cp -- "$file" "$stage/"
+          done
+          touch -h -d "@$SOURCE_DATE_EPOCH" "$stage"/*
+          (cd "$stage" && find . -mindepth 1 -maxdepth 1 -printf '%P\n' | LC_ALL=C sort \
+            | TZ=UTC zip -q -X -D "$OUTPUT/$ARCHIVE" -@)
+          echo "archive=$OUTPUT/$ARCHIVE" >> "$GITHUB_OUTPUT"
           sha256sum "$OUTPUT/$ARCHIVE"
       - name: Get Release Token
         id: sts
@@ -538,8 +694,8 @@ jobs:
       - name: Attach Archive
         uses: $/.github/actions/attach
         with:
-          path: ${{ steps.build.outputs.archive }}
-          sbom: ${{ steps.build.outputs.sbom }}
+          path: ${{ steps.pack.outputs.archive }}
+          sbom: ${{ runner.temp }}/go-release-sbom/${{ matrix.archive }}.cdx.json
           release-id: ${{ needs.tag.outputs.release-id }}
           token: ${{ steps.sts.outputs.token }}
 
@@ -739,12 +895,15 @@ jobs:
 
   checksums:
     name: Checksums
-    needs: [tag, binaries, image, deb]
-    # Once every asset is attached: the binaries, the image and the packages passed, or had nothing
-    # to build. A failed asset leaves the release unsigned, and the draft unfit to publish anyway.
+    needs: [tag, binaries, authenticode, windows, image, deb]
+    # Once every asset is attached: the binaries, the signed Windows binaries, the image and the
+    # packages passed, or had nothing to build. A failed asset leaves the release unsigned, and the
+    # draft unfit to publish anyway.
     if: >-
       always() && needs.tag.result == 'success' && needs.tag.outputs.sign == 'true'
       && (needs.binaries.result == 'success' || needs.binaries.result == 'skipped')
+      && (needs.authenticode.result == 'success' || needs.authenticode.result == 'skipped')
+      && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
       && (needs.image.result == 'success' || needs.image.result == 'skipped')
       && (needs.deb.result == 'success' || needs.deb.result == 'skipped')
     # A private or internal repository runs this on BuildPulse's runner, which has no egress
@@ -898,7 +1057,7 @@ jobs:
 
   finish:
     name: Finish
-    needs: [tag, binaries, image, deb, checksums, sign, signature]
+    needs: [tag, binaries, authenticode, windows, image, deb, checksums, sign, signature]
     # After the attaching jobs, whether they passed, failed or were skipped: merging moves only text.
     if: always() && needs.tag.result == 'success'
     # A private or internal repository runs this on BuildPulse's runner, which has no egress
