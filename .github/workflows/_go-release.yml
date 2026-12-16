@@ -179,7 +179,7 @@ permissions: {}
 env:
   # Builds the image.
   # renovate: datasource=go depName=github.com/google/ko
-  KO_VERSION: v0.19.1
+  KO_VERSION: v0.19.2
   # Pushes the image by digest, and logs in to the registries: ghcr.io for the image and the
   # attestation, and Docker Hub for ko's base image.
   # renovate: datasource=go depName=github.com/google/go-containerregistry
