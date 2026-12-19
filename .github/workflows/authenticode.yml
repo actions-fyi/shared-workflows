@@ -1,0 +1,130 @@
+name: Authenticode Test
+# Tests _authenticode.yml in the merge queue, before a change to it merges, as far as it goes off a
+# release tag: it checks its configuration and the files it's given, installs SimplySign Desktop
+# from Certum's pinned installer, finds signtool, and stops. There is no Certum test certificate,
+# and OpenBao hands the SimplySign code to no ref but a release tag, so the login and the signing
+# are first tested by the next release that signs.
+#
+# It calls the sibling with `$/`, so the queued _authenticode.yml runs. The file it's given is a
+# placeholder named like an executable; nothing signs it.
+#
+# Authenticode Verdict is the job to make required, not the call it checks. A ruleset ignores paths
+# filters, and a required check that never runs would block merging, so the workflow always runs
+# and the changes job decides: only a merge group that changes _authenticode.yml or this file runs
+# the test. A pull request never runs it; its verdict passes, and the merge queue runs the test
+# before the change lands.
+on:
+  pull_request:
+  merge_group:
+
+permissions: {}
+
+# github.ref is refs/pull/<number>/merge for a pull request and a unique
+# refs/heads/gh-readonly-queue/<base>/pr-<number>-<sha> for each merge group entry, so the two never
+# share a group.
+concurrency:
+  group: authenticode-test-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  changes:
+    name: Changed Authenticode Workflow
+    # Only calls GitHub's API; nothing from the pull request runs here
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # Compare the changes against the base
+    outputs:
+      test: ${{ steps.changes.outputs.test }}
+    steps:
+      # A three-dot compare lists what the merge group adds. The API lists at most 300 files, and a
+      # larger or unlistable change is tested rather than guessed.
+      - name: Find Changed Authenticode Workflow
+        id: changes
+        if: github.event_name == 'merge_group'
+        uses: actions/github-script@v9.0.0
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        with:
+          script: |
+            const test = (reason) => {
+              core.notice(reason);
+              core.setOutput('test', 'true');
+            };
+            let files;
+            try {
+              ({ data: { files = [] } } = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo, basehead: `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`,
+              }));
+            } catch {
+              return test("The changed files couldn't be listed, so Authenticode is tested.");
+            }
+            if (files.length >= 300) return test('Too many changed files to list, so Authenticode is tested.');
+            for (const file of files) {
+              for (const path of [file.filename, file.previous_filename]) {
+                if (path === '.github/workflows/_authenticode.yml' || path === '.github/workflows/authenticode.yml') {
+                  return test(`${path} changed, so Authenticode is tested.`);
+                }
+              }
+            }
+            core.notice('Neither _authenticode.yml nor authenticode.yml changed. Nothing to test.');
+
+  prepare:
+    name: Prepare
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Write Test File
+        env:
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          mkdir -p authenticode-test/test
+          printf 'Authenticode test of actions-fyi/shared-workflows %s at %s\n' "$REF" "$SHA" \
+            > authenticode-test/test/test.exe
+      - name: Upload Test File
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: authenticode-test
+          path: authenticode-test
+          if-no-files-found: error
+
+  install:
+    name: Install
+    needs: prepare
+    # What the sign job of _authenticode.yml declares; a called job can't get more.
+    permissions:
+      id-token: write # Request the OIDC token that OpenBao's JWT role checks, on a release tag only
+    uses: $/.github/workflows/_authenticode.yml
+    with:
+      pattern: authenticode-test
+      signed: authenticode-test-signed
+
+  verdict:
+    name: Authenticode Verdict
+    if: always()
+    needs: [changes, prepare, install]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # Passes when the changes job passed and every test job passed or was skipped for want of a
+      # change; fails on any failure or cancellation.
+      - name: Check Authenticode Verdict
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          failed=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key): \(.value.result)"' <<< "$RESULTS")
+          if [[ -n "$failed" ]] || [[ "$(jq -r .changes.result <<< "$RESULTS")" != success ]]; then
+            echo "::error::The Authenticode test didn't pass: ${failed//$'\n'/, }"
+            exit 1
+          fi
+          echo "Every test job passed or had nothing to test."

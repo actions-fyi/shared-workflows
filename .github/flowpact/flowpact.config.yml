@@ -21,4 +21,7 @@ matrixShapes:
     keys: [name, directory, modules, workspace, version-file, task-tool]
   # _go-release.yml's tag job builds one entry per command and platform; see its Find Commands step.
   .github/workflows/_go-release.yml#binaries:
-    keys: [name, package, binary, goos, goarch, goarm, archive]
+    keys: [name, package, binary, goos, goarch, goarm, stem, archive, signed]
+  # Its windows job takes the entries of that matrix that are signed, unchanged.
+  .github/workflows/_go-release.yml#windows:
+    keys: [name, package, binary, goos, goarch, goarm, stem, archive, signed]
