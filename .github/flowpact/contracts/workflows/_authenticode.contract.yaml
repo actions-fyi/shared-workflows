@@ -34,6 +34,13 @@ consumers:
       - signed
     reads:
       - signed
+  - from: .github/workflows/_go-release.yml
+    job: msi-authenticode
+    passes:
+      - pattern
+      - signed
+    reads:
+      - signed
   - from: .github/workflows/authenticode.yml
     job: install
     passes:
