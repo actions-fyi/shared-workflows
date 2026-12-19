@@ -995,6 +995,9 @@ jobs:
   sign:
     name: Sign
     needs: checksums
+    # Without a status check of its own, this would inherit success(), which a skipped job anywhere
+    # upstream fails: Image, Deb or Authenticode is skipped in most releases.
+    if: always() && needs.checksums.result == 'success'
     # What the sign job of _gpg-sign.yml declares; a called job can't get more.
     permissions:
       contents: read # Let the egress firewall read the repository's policy
@@ -1012,6 +1015,8 @@ jobs:
   signature:
     name: Signature
     needs: [tag, checksums, sign]
+    # As Sign: success() would fail on any skipped job upstream.
+    if: always() && needs.sign.result == 'success'
     # A private or internal repository runs this on BuildPulse's runner, which has no egress
     # firewall.
     runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
