@@ -1,0 +1,185 @@
+name: MSI Install
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and checks that an MSI installs, upgrades and uninstalls
+# cleanly: the caller is a test workflow that built the MSI, _msi-test.yml for Go, which calls it
+# on pull requests and merge groups. It runs as part of the caller's run.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# It takes nothing but the MSIs, as an artifact of the caller's run: two .msi files of one product
+# at two versions, for x64. It knows nothing of the language or of what the MSI installs, so any
+# build can call it.
+#
+# The job, with msiexec, silently (/qn /norestart), as the runner's elevated administrator, on a
+# machine without the product:
+# - Check reads each MSI's ProductCode, UpgradeCode and ProductVersion: the two must share the
+#   UpgradeCode and differ in the ProductCode and the version, as a major upgrade does, and no
+#   product of that UpgradeCode may be installed yet.
+# - Install: msiexec /i of the lower version, which must leave exactly that product installed, at
+#   its version.
+# - Upgrade: msiexec /i of the higher version, which must replace it: the higher version installed,
+#   the lower one gone, one product of the UpgradeCode.
+# - Uninstall: msiexec /x of the higher version, which must leave no product of the UpgradeCode.
+# msiexec must exit with 0 at each step: a reboot request (3010) fails it too. Its verbose log is
+# printed when a step fails. Windows Installer answers what is installed through its COM API,
+# which the steps call by name.
+#
+# The job holds no permission: it reads the artifact with the run's own runtime token, so the
+# calling job needs to grant nothing.
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: >-
+          The name of an artifact of the caller's run that holds two .msi files of one product at
+          two versions, for x64.
+        type: string
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  install:
+    name: Install, Upgrade and Uninstall
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download MSIs
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/msi-install
+      # Each step is a process of its own, so the database handles this one opens are closed before
+      # msiexec opens the files.
+      - name: Check MSIs
+        id: msis
+        env:
+          DIRECTORY: ${{ runner.temp }}/msi-install
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          function Invoke-Com($object, [string]$name, [System.Reflection.BindingFlags]$kind, [object[]]$arguments = @()) {
+            $object.GetType().InvokeMember($name, $kind, $null, $object, $arguments)
+          }
+          function Get-MsiProperty([string]$path, [string]$property) {
+            $database = Invoke-Com $installer OpenDatabase InvokeMethod @($path, 0)
+            $view = Invoke-Com $database OpenView InvokeMethod @("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = '$property'")
+            Invoke-Com $view Execute InvokeMethod | Out-Null
+            $record = Invoke-Com $view Fetch InvokeMethod
+            if ($null -eq $record) { throw "$path has no $property." }
+            $value = Invoke-Com $record StringData GetProperty @(1)
+            Invoke-Com $view Close InvokeMethod | Out-Null
+            return $value
+          }
+          $files = @(Get-ChildItem -Path $env:DIRECTORY -Filter *.msi -File)
+          if ($files.Count -ne 2) { throw "The artifact holds $($files.Count) .msi files, not two." }
+          $msis = foreach ($file in $files) {
+            [pscustomobject]@{
+              Path = $file.FullName
+              ProductCode = Get-MsiProperty $file.FullName ProductCode
+              UpgradeCode = Get-MsiProperty $file.FullName UpgradeCode
+              Version = Get-MsiProperty $file.FullName ProductVersion
+            }
+          }
+          if ($msis[0].UpgradeCode -ne $msis[1].UpgradeCode) {
+            throw "The MSIs have two UpgradeCodes, $($msis[0].UpgradeCode) and $($msis[1].UpgradeCode); a major upgrade needs one."
+          }
+          if ($msis[0].ProductCode -eq $msis[1].ProductCode) {
+            throw "Both MSIs have the ProductCode $($msis[0].ProductCode); a major upgrade needs a new one."
+          }
+          $msis = @($msis | Sort-Object { [version]$_.Version })
+          if ([version]$msis[0].Version -eq [version]$msis[1].Version) {
+            throw "Both MSIs are version $($msis[0].Version); build them at two versions."
+          }
+          $related = Invoke-Com $installer RelatedProducts GetProperty @($msis[0].UpgradeCode)
+          $count = Invoke-Com $related Count GetProperty
+          if ($count -ne 0) { throw "The runner already has a product of UpgradeCode $($msis[0].UpgradeCode); the check needs a machine without it." }
+          @(
+            "upgrade-code=$($msis[0].UpgradeCode)"
+            "older=$($msis[0].Path)"
+            "older-code=$($msis[0].ProductCode)"
+            "older-version=$($msis[0].Version)"
+            "newer=$($msis[1].Path)"
+            "newer-code=$($msis[1].ProductCode)"
+            "newer-version=$($msis[1].Version)"
+          ) | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "::notice::Installing $($msis[0].Version), upgrading to $($msis[1].Version), uninstalling it."
+      - name: Install
+        env:
+          FILE: ${{ steps.msis.outputs.older }}
+          UPGRADE_CODE: ${{ steps.msis.outputs.upgrade-code }}
+          CODE: ${{ steps.msis.outputs.older-code }}
+          VERSION: ${{ steps.msis.outputs.older-version }}
+          LOG: ${{ runner.temp }}\msi-install.log
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          function Invoke-Com($object, [string]$name, [System.Reflection.BindingFlags]$kind, [object[]]$arguments = @()) {
+            $object.GetType().InvokeMember($name, $kind, $null, $object, $arguments)
+          }
+          $process = Start-Process msiexec.exe -ArgumentList @('/i', "`"$env:FILE`"", '/qn', '/norestart', '/l*v', "`"$env:LOG`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            Get-Content -LiteralPath $env:LOG -ErrorAction SilentlyContinue
+            throw "msiexec /i of $env:VERSION exited with $($process.ExitCode)."
+          }
+          if ((Invoke-Com $installer ProductState GetProperty @($env:CODE)) -ne 5) {
+            throw "After msiexec /i, product $env:CODE isn't installed."
+          }
+          $installed = Invoke-Com $installer ProductInfo GetProperty @($env:CODE, 'VersionString')
+          if ($installed -ne $env:VERSION) { throw "The installed version is $installed, not $env:VERSION." }
+          $count = Invoke-Com (Invoke-Com $installer RelatedProducts GetProperty @($env:UPGRADE_CODE)) Count GetProperty
+          if ($count -ne 1) { throw "$count products of UpgradeCode $env:UPGRADE_CODE are installed, not one." }
+      - name: Upgrade
+        env:
+          FILE: ${{ steps.msis.outputs.newer }}
+          UPGRADE_CODE: ${{ steps.msis.outputs.upgrade-code }}
+          OLDER_CODE: ${{ steps.msis.outputs.older-code }}
+          CODE: ${{ steps.msis.outputs.newer-code }}
+          VERSION: ${{ steps.msis.outputs.newer-version }}
+          LOG: ${{ runner.temp }}\msi-upgrade.log
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          function Invoke-Com($object, [string]$name, [System.Reflection.BindingFlags]$kind, [object[]]$arguments = @()) {
+            $object.GetType().InvokeMember($name, $kind, $null, $object, $arguments)
+          }
+          $process = Start-Process msiexec.exe -ArgumentList @('/i', "`"$env:FILE`"", '/qn', '/norestart', '/l*v', "`"$env:LOG`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            Get-Content -LiteralPath $env:LOG -ErrorAction SilentlyContinue
+            throw "msiexec /i of $env:VERSION exited with $($process.ExitCode)."
+          }
+          if ((Invoke-Com $installer ProductState GetProperty @($env:CODE)) -ne 5) {
+            throw "After the upgrade, product $env:CODE isn't installed."
+          }
+          if ((Invoke-Com $installer ProductState GetProperty @($env:OLDER_CODE)) -eq 5) {
+            throw "After the upgrade, the older product $env:OLDER_CODE is still installed."
+          }
+          $installed = Invoke-Com $installer ProductInfo GetProperty @($env:CODE, 'VersionString')
+          if ($installed -ne $env:VERSION) { throw "The installed version is $installed, not $env:VERSION." }
+          $count = Invoke-Com (Invoke-Com $installer RelatedProducts GetProperty @($env:UPGRADE_CODE)) Count GetProperty
+          if ($count -ne 1) { throw "$count products of UpgradeCode $env:UPGRADE_CODE are installed, not one." }
+      - name: Uninstall
+        env:
+          FILE: ${{ steps.msis.outputs.newer }}
+          UPGRADE_CODE: ${{ steps.msis.outputs.upgrade-code }}
+          VERSION: ${{ steps.msis.outputs.newer-version }}
+          LOG: ${{ runner.temp }}\msi-uninstall.log
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          function Invoke-Com($object, [string]$name, [System.Reflection.BindingFlags]$kind, [object[]]$arguments = @()) {
+            $object.GetType().InvokeMember($name, $kind, $null, $object, $arguments)
+          }
+          $process = Start-Process msiexec.exe -ArgumentList @('/x', "`"$env:FILE`"", '/qn', '/norestart', '/l*v', "`"$env:LOG`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            Get-Content -LiteralPath $env:LOG -ErrorAction SilentlyContinue
+            throw "msiexec /x of $env:VERSION exited with $($process.ExitCode)."
+          }
+          $count = Invoke-Com (Invoke-Com $installer RelatedProducts GetProperty @($env:UPGRADE_CODE)) Count GetProperty
+          if ($count -ne 0) { throw "After msiexec /x, $count products of UpgradeCode $env:UPGRADE_CODE are still installed." }

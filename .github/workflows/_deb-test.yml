@@ -1,0 +1,262 @@
+name: Test Deb
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and tests a Go repository's Debian package before a change
+# merges: the caller is deb.yml of actions-fyi/ruleset-workflows, the org ruleset workflow for the
+# repositories whose custom property go-release-features holds deb, on pull requests and merge
+# groups. Releases build the .deb with _go-release.yml and _deb.yml; this builds it the same way,
+# so a change that breaks the package fails before it reaches a tag. It runs as part of the
+# caller's run, in the target repository's context.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# The jobs:
+# - Build builds the commands for linux/amd64 as _go-release.yml's deb job does, with -trimpath,
+#   CGO_ENABLED=0 and -ldflags "-s -w", every command at once into $BUILD_DIR under its binary
+#   name, and packs them twice with nfpm from the repository's packaging/nfpm.yaml (see _deb.yml for
+#   what it must hold), as versions 0.0.1 and 0.0.2, so the package can be upgraded. The binaries
+#   also get the build tag servicetest, which a repository can give files of test hooks that its
+#   round trip needs in the packaged binary; without such files, the binary is the release's.
+#   Both .deb files go into one artifact.
+# - Install calls _deb-install.yml, the sibling at this workflow's own tag, with only that
+#   artifact: it installs 0.0.1, upgrades to 0.0.2, removes and purges it, and checks dpkg's view
+#   of the package after each step.
+# - Service Test runs the repository's own round trip against the same two packages, where it has
+#   one: a test TestServiceRoundTrip in a test file built only with the servicetest tag, such as
+#   //go:build linux && servicetest. Build finds the packages whose tests change with that tag; each
+#   is compiled with go test -c -tags servicetest and its TestServiceRoundTrip runs as root, with
+#   SERVICETEST_DEB set to the 0.0.1 package and SERVICETEST_DEB_UPGRADE to the 0.0.2 one. A
+#   package with servicetest files but no such test fails the job. Where no package has any, the
+#   job is skipped.
+#
+# The commands are those of the commands input, the repository's variable GO_RELEASE_COMMANDS that
+# the caller passes in, as for releases; without it, every package main of the root module outside
+# internal directories.
+#
+# The calling job must grant what the jobs below declare, or the call fails before anything runs:
+#   contents: read      # check the repository out
+on:
+  workflow_call:
+    inputs:
+      commands:
+        description: >-
+          The packages of the root module the .deb packs, as directories such as ./cmd/app,
+          separated by spaces. Empty for every package main outside internal directories.
+        type: string
+        required: false
+        default: ''
+
+permissions: {}
+
+env:
+  # Packs the .deb, as _deb.yml does.
+  # renovate: datasource=go depName=github.com/goreleaser/nfpm/v2
+  NFPM_VERSION: v2.49.2
+  CONFIG: packaging/nfpm.yaml
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read # Check the repository out
+    outputs:
+      older: ${{ steps.package.outputs.older }}
+      newer: ${{ steps.package.outputs.newer }}
+      servicetest: ${{ steps.servicetest.outputs.packages }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Installed with GOTOOLCHAIN=auto, since it may need a newer Go than the repository's; the go
+      # command verifies it against the checksum database.
+      - name: Install nfpm
+        env:
+          GOTOOLCHAIN: auto
+          GOBIN: ${{ runner.temp }}/bin
+        run: |
+          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION"
+          echo "$GOBIN" >> "$GITHUB_PATH"
+      # go list reads the module's packages; it builds and runs nothing. The commands are checked
+      # against a strict pattern, as _go-release.yml checks them.
+      - name: Find Commands
+        id: commands
+        env:
+          COMMANDS: ${{ inputs.commands }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [[ -f "$CONFIG" && ! -L "$CONFIG" ]] || fail "The repository has no nfpm config $CONFIG to package."
+          mains="$(go list -f '{{if eq .Name "main"}}{{.Dir}}{{end}}' ./...)" \
+            || fail "go list couldn't load the root module's packages."
+          root="$(pwd)"
+          declare -A known
+          while read -r dir; do
+            [[ -n "$dir" ]] && known[".${dir#"$root"}"]=1
+          done <<< "$mains"
+          selected=()
+          if [[ -n "$COMMANDS" ]]; then
+            for command in $COMMANDS; do
+              command="${command%/}"
+              [[ "$command" =~ ^\.(/[A-Za-z0-9._-]+)*$ && ! "$command" =~ /\.\.?(/|$) ]] \
+                || fail "The commands input holds $command, which isn't a directory such as ./cmd/app."
+              [[ -n "${known[$command]:-}" ]] \
+                || fail "The commands input holds $command, which isn't a package main of the root module."
+              selected+=("$command")
+            done
+          else
+            for command in "${!known[@]}"; do
+              [[ "$command" =~ (^|/)internal(/|$) ]] && continue
+              [[ "$command" =~ ^\.(/[A-Za-z0-9._-]+)*$ ]] \
+                || fail "The package main in $command has a path outside letters, digits and . _ -; name the commands in the variable GO_RELEASE_COMMANDS."
+              selected+=("$command")
+            done
+          fi
+          (( ${#selected[@]} > 0 )) || fail "The root module has no command to package."
+          echo "commands=$(printf '%s\n' "${selected[@]}" | sort | paste -sd ' ')" >> "$GITHUB_OUTPUT"
+      - name: Build
+        id: build
+        env:
+          COMMANDS: ${{ steps.commands.outputs.commands }}
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          BUILD_DIR="$(mktemp -d "$RUNNER_TEMP/deb-build.XXXXXXXX")"
+          # shellcheck disable=SC2086 # Checked directories, one per word.
+          go build -trimpath -tags servicetest -ldflags "-s -w" -o "$BUILD_DIR/" $COMMANDS
+          echo "directory=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+          ls -l "$BUILD_DIR"
+      - name: Package
+        id: package
+        env:
+          BUILD_DIR: ${{ steps.build.outputs.directory }}
+          ARCH: amd64
+          SOURCE_DATE_EPOCH: '0'
+          OUTPUT: ${{ runner.temp }}/deb-test
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          mkdir -p "$OUTPUT"
+          for VERSION in 0.0.1 0.0.2; do
+            export VERSION
+            target="$(mktemp -d "$RUNNER_TEMP/deb.XXXXXXXX")"
+            nfpm package --config "$CONFIG" --packager deb --target "$target/" \
+              || fail "nfpm couldn't package $CONFIG as $VERSION."
+            files=("$target"/*)
+            (( ${#files[@]} == 1 )) && [[ "${files[0]}" == *.deb && -f "${files[0]}" ]] \
+              || fail "nfpm didn't write exactly one .deb."
+            version="$(dpkg-deb --field "${files[0]}" Version)"
+            architecture="$(dpkg-deb --field "${files[0]}" Architecture)"
+            [[ "$version" == "$VERSION" ]] \
+              || fail "The package's version is $version, not $VERSION; take it from \${VERSION} in $CONFIG."
+            [[ "$architecture" == amd64 ]] \
+              || fail "The package's architecture is $architecture, not amd64; take it from \${ARCH} in $CONFIG."
+            name="$(dpkg-deb --field "${files[0]}" Package)_${VERSION}_amd64.deb"
+            mv -- "${files[0]}" "$OUTPUT/$name"
+            dpkg-deb --info "$OUTPUT/$name"
+            dpkg-deb --contents "$OUTPUT/$name"
+            if [[ "$VERSION" == 0.0.1 ]]; then
+              echo "older=$name" >> "$GITHUB_OUTPUT"
+            else
+              echo "newer=$name" >> "$GITHUB_OUTPUT"
+            fi
+          done
+      # The packages whose test files differ with the servicetest tag, for Linux. go list reads them;
+      # it builds and runs nothing.
+      - name: Find Service Tests
+        id: servicetest
+        env:
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          format='{{.ImportPath}} {{join .TestGoFiles ","}} {{join .XTestGoFiles ","}}'
+          without="$(go list -f "$format" ./... | sort)"
+          with="$(go list -tags servicetest -f "$format" ./... | sort)"
+          packages="$(comm -13 <(echo "$without") <(echo "$with") | cut -d' ' -f1 | paste -sd ' ')"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          if [[ -n "$packages" ]]; then
+            echo "::notice::Service round trips in: $packages"
+          else
+            echo "::notice::No package has tests built with the servicetest tag, so Service Test is skipped."
+          fi
+      - name: Upload Packages
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: deb-test-packages
+          path: ${{ runner.temp }}/deb-test
+          if-no-files-found: error
+          overwrite: true
+
+  install:
+    name: Install
+    needs: build
+    permissions: {}
+    uses: $/.github/workflows/_deb-install.yml
+    with:
+      artifact: deb-test-packages
+
+  servicetest:
+    name: Service Test
+    needs: build
+    if: needs.build.outputs.servicetest != ''
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read # Check the repository out
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Download Packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: deb-test-packages
+          path: ${{ runner.temp }}/deb-test
+      # Compiled as the runner's user, run as root: the round trip installs the packages.
+      - name: Service Round Trip
+        env:
+          PACKAGES: ${{ needs.build.outputs.servicetest }}
+          OLDER: ${{ runner.temp }}/deb-test/${{ needs.build.outputs.older }}
+          NEWER: ${{ runner.temp }}/deb-test/${{ needs.build.outputs.newer }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          for package in $PACKAGES; do
+            binary="$(mktemp -d "$RUNNER_TEMP/servicetest.XXXXXXXX")/servicetest.test"
+            go test -c -tags servicetest -o "$binary" "$package" || fail "go test -c couldn't compile $package."
+            dir="$(go list -f '{{.Dir}}' "$package")"
+            echo "::group::$package"
+            log="$binary.log"
+            status=0
+            # In the package's directory, as go test runs a test.
+            (cd "$dir" && sudo env SERVICETEST_DEB="$OLDER" SERVICETEST_DEB_UPGRADE="$NEWER" \
+              "$binary" -test.run '^TestServiceRoundTrip$' -test.count=1 -test.v -test.timeout 15m) 2>&1 \
+              | tee "$log" || status=$?
+            echo "::endgroup::"
+            (( status == 0 )) || fail "The service round trip of $package failed."
+            ! grep -q '^testing: warning: no tests to run' "$log" \
+              || fail "$package has tests built with the servicetest tag, but no TestServiceRoundTrip."
+          done
