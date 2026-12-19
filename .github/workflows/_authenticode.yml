@@ -2,7 +2,7 @@ name: Authenticode
 # Signs Windows files, .exe, .dll and .msi, with the org's Certum code signing certificate, whose key
 # lives in Certum's SimplySign cloud and never leaves it. A release workflow uploads the files to
 # sign as artifacts earlier in the same run, calls this workflow, and downloads the signed files as
-# another artifact: _go-release.yml's Windows binaries, and later the MSI.
+# another artifact: _go-release.yml's Windows binaries, and its MSI.
 #
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #

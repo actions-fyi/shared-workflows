@@ -32,6 +32,11 @@ name: Release
 #   workflow's own tag, which signs the executables with the org's Certum code signing
 #   certificate and verifies the signatures; Windows packs each signed executable as Binaries packs
 #   the other archives, and attaches it with its SBOM.
+# - MSI, MSI Authenticode and the signed MSI, when the custom property go-release-features holds
+#   msi, after Authenticode, one MSI per windows platform: MSI builds the repository's WiX project
+#   with that platform's signed executables, so the installed files carry their signatures; MSI
+#   Authenticode calls _authenticode.yml again, which signs the MSIs; the signed MSI job attaches
+#   each. The release environment may ask its reviewers once more for that second signing.
 # - Image, when the custom property go-release-features holds image: builds the image-package input with
 #   ko for the linux platforms, pushes it by digest only, without a tag, attests it in the
 #   registry, and attaches a text file with the image's reference and digest, which
@@ -42,7 +47,7 @@ name: Release
 #   with nfpm as the repository's packaging/nfpm.yaml says, and attaches it. _deb.yml attests the
 #   .deb itself, since it builds it, so _distribute.yml verifies a .deb against _deb.yml.
 # - Checksums, Sign and Signature, when the custom property go-release-features holds sign, after the
-#   binaries, the signed Windows binaries, the image and the packages: Checksums downloads the draft's assets, writes their SHA-256 sums in
+#   binaries, the signed Windows binaries, the MSI, the image and the packages: Checksums downloads the draft's assets, writes their SHA-256 sums in
 #   sha256sum's format as <repository>_<version>_SHA256SUMS, and attaches that file; Sign calls
 #   _gpg-sign.yml, the sibling at this workflow's own tag, which signs it with the org's release
 #   key in OpenBao; Signature attaches the detached, armored signature as
@@ -59,7 +64,9 @@ name: Release
 # it. The signature proves itself with gpg; the attestation is what lets _distribute.yml accept it.
 # A signed Windows executable comes back from _authenticode.yml's job, which verified its
 # signature, and Windows packs, attests and attaches it; Authenticode proves the executable's
-# signer, the attestation the archive's.
+# signer, the attestation the archive's. A signed MSI comes back the same way, and the signed MSI
+# job attests and attaches it. The MSI, unlike the archives, isn't reproducible: WiX writes a new
+# product code and the build's time into each one.
 #
 # Builds are reproducible from the tag: -trimpath, CGO_ENABLED=0, and SOURCE_DATE_EPOCH from the
 # commit's time, which also dates the archives' entries. -ldflags stamp main.version with the tag
@@ -89,6 +96,13 @@ name: Release
 #     - authenticode: sign the Windows executables with the org's Certum certificate before they
 #       are packed. It needs a windows platform in go-release-platforms, so Read Properties fails
 #       a release without one, and the same release environment as sign; see _authenticode.yml.
+#     - msi: build a signed MSI for each windows platform. It needs authenticode, so Read
+#       Properties fails a release that selects msi without it. The repository's packaging/msi
+#       holds one WiX project, a .wixproj of the WixToolset.Sdk, which builds with these MSBuild
+#       properties: ProductVersion, the tag's MAJOR.MINOR.PATCH without a prerelease suffix, since
+#       Windows Installer compares only those fields, each at most 255.255.65535; BinariesDir, a
+#       directory that holds the platform's signed executables as <binary>.exe; and
+#       InstallerPlatform, x64, arm64 or x86 for windows/amd64, arm64 or 386.
 # - Repository variables, for free-form values, which the template passes in:
 #   - GO_RELEASE_COMMANDS, the commands input: the packages to ship as binaries, as directories of
 #     the root module such as ./cmd/app, separated by spaces. Without it, every package main of
@@ -122,6 +136,7 @@ name: Release
 # - The image's reference is attached as <binary>_<version>_image.txt.
 # - A .deb is attached as <package>_<version>_<architecture>.deb, with the package name the nfpm
 #   config gives and the Debian architecture, such as amd64 or armhf.
+# - An MSI is attached as <repository>_<version>_windows_<goarch>.msi.
 # - The checksums are attached as <repository>_<version>_SHA256SUMS, and their signature as
 #   <repository>_<version>_SHA256SUMS.asc, after the repository's name.
 #
@@ -139,7 +154,7 @@ name: Release
 # - Sign's OIDC token logs in to OpenBao, whose release-signing role accepts only _gpg-sign.yml at
 #   a v* tag of this repository, in the caller's release environment, on a v* tag.
 # - Authenticode's OIDC token logs in to OpenBao the same way, whose authenticode-signing role
-#   accepts only _authenticode.yml, for the SimplySign code.
+#   accepts only _authenticode.yml, for the SimplySign code; MSI Authenticode's likewise.
 # The jobs run the repository's code at the tag, which only release managers can push: a tag
 # ruleset on v* must restrict who creates them, and forbid updating and deleting them.
 #
@@ -221,6 +236,7 @@ jobs:
       epoch: ${{ steps.tag.outputs.epoch }}
       binaries: ${{ steps.commands.outputs.binaries }}
       windows: ${{ steps.commands.outputs.windows }}
+      msi: ${{ steps.commands.outputs.msi }}
       image: ${{ steps.properties.outputs.image }}
       sign: ${{ steps.properties.outputs.sign }}
       image-platforms: ${{ steps.properties.outputs.image-platforms }}
@@ -305,8 +321,8 @@ jobs:
           features="$(jq -c '(.["go-release-features"] // [])
             | if type == "array" then . elif type == "string" then [.] else [] end' <<< "$PROPERTIES")"
           while IFS= read -r feature; do
-            [[ "$feature" =~ ^(image|deb|sign|apt|authenticode)$ ]] \
-              || fail "The custom property go-release-features holds $feature, which isn't image, deb, sign, apt or authenticode."
+            [[ "$feature" =~ ^(image|deb|sign|apt|authenticode|msi)$ ]] \
+              || fail "The custom property go-release-features holds $feature, which isn't image, deb, sign, apt, authenticode or msi."
           done < <(jq -r '.[]' <<< "$features")
           has() { jq -e --arg feature "$1" 'index($feature) != null' <<< "$features" > /dev/null; }
           image=false
@@ -330,6 +346,13 @@ jobs:
           if [[ "$authenticode" == true ]] && ! jq -e 'any(.[]; startswith("windows/"))' <<< "$platforms" > /dev/null; then
             fail "The custom property go-release-features holds authenticode, but go-release-platforms holds no windows platform to sign binaries for."
           fi
+          msi=false
+          has msi && msi=true
+          # The MSI packs the signed executables and is signed itself; unsigned, Windows warns
+          # whoever runs it.
+          if [[ "$msi" == true && "$authenticode" != true ]]; then
+            fail "The custom property go-release-features holds msi but not authenticode. The MSI packs the signed Windows executables and is signed itself, so select authenticode as well."
+          fi
           deb_platforms='[]'
           if [[ "$deb" == true ]]; then
             deb_platforms="$(jq -c '[.[] | select(startswith("linux/"))]
@@ -341,10 +364,11 @@ jobs:
             echo "image-platforms=$image_platforms"
             echo "sign=$sign"
             echo "authenticode=$authenticode"
+            echo "msi=$msi"
             echo "deb=$deb"
             echo "deb-platforms=$deb_platforms"
           } >> "$GITHUB_OUTPUT"
-          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}. Deb: $deb$([[ "$deb" == true ]] && jq -r '" for " + join(", ")' <<< "$deb_platforms"). Sign: $sign. Authenticode: $authenticode."
+          echo "::notice::Platforms: $(jq -r 'if length == 0 then "none" else join(", ") end' <<< "$platforms"). Image: $image${image_platforms:+ for $image_platforms}. Deb: $deb$([[ "$deb" == true ]] && jq -r '" for " + join(", ")' <<< "$deb_platforms"). Sign: $sign. Authenticode: $authenticode. MSI: $msi."
       - name: Set up Go
         if: steps.properties.outputs.platforms != '[]' || steps.properties.outputs.deb == 'true'
         uses: actions/setup-go@v7.1.0
@@ -360,7 +384,9 @@ jobs:
           PLATFORMS: ${{ steps.properties.outputs.platforms }}
           DEB: ${{ steps.properties.outputs.deb }}
           AUTHENTICODE: ${{ steps.properties.outputs.authenticode }}
+          MSI: ${{ steps.properties.outputs.msi }}
           VERSION: ${{ steps.tag.outputs.version }}
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
         run: |
           fail() {
             echo "::error::$1"
@@ -369,6 +395,7 @@ jobs:
           if [[ "$PLATFORMS" == '[]' && "$DEB" != true ]]; then
             echo "binaries=[]" >> "$GITHUB_OUTPUT"
             echo "windows=[]" >> "$GITHUB_OUTPUT"
+            echo "msi=[]" >> "$GITHUB_OUTPUT"
             echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built."
             exit 0
           fi
@@ -411,8 +438,11 @@ jobs:
           if (( ${#selected[@]} == 0 )); then
             [[ "$DEB" != true ]] \
               || fail "The custom property go-release-features holds deb, but the root module has no command to package."
+            [[ "$MSI" != true ]] \
+              || fail "The custom property go-release-features holds msi, but the root module has no command to package."
             echo "binaries=[]" >> "$GITHUB_OUTPUT"
             echo "windows=[]" >> "$GITHUB_OUTPUT"
+            echo "msi=[]" >> "$GITHUB_OUTPUT"
             echo "::notice::The root module has no command to ship, so no binaries are built."
             exit 0
           fi
@@ -443,11 +473,32 @@ jobs:
                    signed: ($authenticode and $goos == "windows")}]' \
               <<< "$binaries")"
           done
+          windows="$(jq -c '[.[] | select(.signed)]' <<< "$binaries")"
+          # One MSI per windows platform, packing that platform's signed executables. Windows
+          # Installer reads a version as MAJOR.MINOR.PATCH, up to 255.255.65535, and compares those
+          # three fields on an upgrade, so a prerelease's MSI has its release's version.
+          msi='[]'
+          if [[ "$MSI" == true ]]; then
+            product="${VERSION%%-*}"
+            IFS=. read -r major minor patch <<< "$product"
+            (( major <= 255 && minor <= 255 && patch <= 65535 )) \
+              || fail "Windows Installer takes versions up to 255.255.65535, so $VERSION can't be an MSI's version."
+            msi="$(jq -c --arg repository "$REPOSITORY_NAME" --arg version "$VERSION" --arg product "$product" '
+              group_by(.goarch) | map(.[0].goarch as $goarch | {
+                name: "MSI (windows/\($goarch))", goarch: $goarch, version: $product,
+                platform: ({amd64: "x64", arm64: "arm64", "386": "x86"}[$goarch] // ""),
+                file: "\($repository)_\($version)_windows_\($goarch).msi",
+                executables: map("\(.stem)/\(.binary).exe")})' <<< "$windows")"
+            unsupported="$(jq -r '[.[] | select(.platform == "") | "windows/\(.goarch)"] | join(", ")' <<< "$msi")"
+            [[ -z "$unsupported" ]] \
+              || fail "The custom property go-release-features holds msi, but Windows Installer has no platform for $unsupported."
+          fi
           # For the .deb's build, which packs every command, for its own platforms.
           {
             echo "commands=$(printf '%s\n' "${selected[@]}" | sort | paste -sd ' ')"
             echo "binaries=$binaries"
-            echo "windows=$(jq -c '[.[] | select(.signed)]' <<< "$binaries")"
+            echo "windows=$windows"
+            echo "msi=$msi"
           } >> "$GITHUB_OUTPUT"
           if [[ "$PLATFORMS" == '[]' ]]; then
             echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built; the .deb packs ${selected[*]}."
@@ -698,6 +749,146 @@ jobs:
           release-id: ${{ needs.tag.outputs.release-id }}
           token: ${{ steps.sts.outputs.token }}
 
+  msi:
+    name: ${{ matrix.name }}
+    needs: [tag, authenticode]
+    if: needs.tag.outputs.msi != '[]'
+    # WiX builds on Windows only. The build runs the repository's MSBuild project at the tag, as
+    # Binaries runs its go build, so the job holds no token but one that reads the repository.
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read # Check the repository out
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.tag.outputs.msi) }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Signed Executables
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.authenticode.outputs.signed }}
+          path: ${{ runner.temp }}/go-release-signed
+      # The repository's project in packaging/msi, with the platform's signed executables, which
+      # _authenticode.yml verified, in BinariesDir under their binaries' names. The .NET SDK comes
+      # with the runner, and restores the WiX SDK from NuGet: nothing is cached.
+      - name: Build MSI
+        id: build
+        env:
+          VERSION: ${{ matrix.version }}
+          PLATFORM: ${{ matrix.platform }}
+          FILE: ${{ matrix.file }}
+          EXECUTABLES: ${{ toJSON(matrix.executables) }}
+          SIGNED: ${{ runner.temp }}/go-release-signed
+          OUTPUT: ${{ runner.temp }}/go-release-msi
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $projects = @(Get-ChildItem -Path packaging/msi -Filter *.wixproj -File -ErrorAction SilentlyContinue)
+          if ($projects.Count -ne 1) {
+            throw "packaging/msi must hold exactly one .wixproj, not $($projects.Count)."
+          }
+          $binaries = Join-Path $env:RUNNER_TEMP 'go-release-msi-binaries'
+          New-Item -ItemType Directory -Force -Path $binaries | Out-Null
+          foreach ($executable in @($env:EXECUTABLES | ConvertFrom-Json)) {
+            $source = Join-Path $env:SIGNED $executable
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+              throw "The signed files hold no $executable."
+            }
+            Copy-Item -LiteralPath $source -Destination $binaries
+          }
+          $build = Join-Path $env:RUNNER_TEMP 'go-release-msi-build'
+          dotnet build $projects[0].FullName -c Release --no-incremental -o $build `
+            "-p:ProductVersion=$env:VERSION" "-p:BinariesDir=$binaries" "-p:InstallerPlatform=$env:PLATFORM"
+          if ($LASTEXITCODE -ne 0) {
+            throw "dotnet build of packaging/msi/$($projects[0].Name) failed with exit code $LASTEXITCODE."
+          }
+          $msis = @(Get-ChildItem -Path $build -Filter *.msi -File)
+          if ($msis.Count -ne 1) {
+            throw "The build wrote $($msis.Count) .msi files, not one."
+          }
+          New-Item -ItemType Directory -Force -Path $env:OUTPUT | Out-Null
+          Copy-Item -LiteralPath $msis[0].FullName -Destination (Join-Path $env:OUTPUT $env:FILE)
+          Write-Output "Built $env:FILE, version $env:VERSION for $env:PLATFORM."
+      # For MSI Authenticode, then the signed MSI job, which attaches it. overwrite: a re-run of a
+      # failed attempt uploads under the same name.
+      - name: Upload MSI
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: go-release-msi-unsigned-${{ matrix.goarch }}
+          path: ${{ runner.temp }}/go-release-msi
+          if-no-files-found: error
+          overwrite: true
+
+  msi-authenticode:
+    name: MSI Authenticode
+    needs: msi
+    # What the sign job of _authenticode.yml declares; a called job can't get more.
+    permissions:
+      id-token: write # Request the OIDC token that OpenBao's authenticode-signing role checks
+    # The sibling at this workflow's own tag, as for Authenticode.
+    uses: $/.github/workflows/_authenticode.yml
+    with:
+      pattern: go-release-msi-unsigned-*
+      signed: go-release-msi-signed
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+
+  msi-attach:
+    name: ${{ matrix.name }}, signed
+    needs: [tag, msi-authenticode]
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Sign the attestation, and exchange for the Octo STS token that uploads
+      attestations: write # Store the attestation
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.tag.outputs.msi) }}
+    steps:
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Signed MSI
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.msi-authenticode.outputs.signed }}
+          path: ${{ runner.temp }}/go-release-msi-signed
+      # _authenticode.yml signed and verified it; this only finds it.
+      - name: Check MSI
+        id: msi
+        env:
+          FILE: ${{ runner.temp }}/go-release-msi-signed/${{ matrix.file }}
+        run: |
+          if [[ ! -f "$FILE" || -L "$FILE" ]]; then
+            echo "::error::The signed files hold no ${FILE##*/}."
+            exit 1
+          fi
+          sha256sum "$FILE"
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: go-release
+      - name: Attach MSI
+        uses: $/.github/actions/attach
+        with:
+          path: ${{ steps.msi.outputs.file }}
+          release-id: ${{ needs.tag.outputs.release-id }}
+          token: ${{ steps.sts.outputs.token }}
+
   image:
     name: Image
     needs: tag
@@ -894,15 +1085,18 @@ jobs:
 
   checksums:
     name: Checksums
-    needs: [tag, binaries, authenticode, windows, image, deb]
-    # Once every asset is attached: the binaries, the signed Windows binaries, the image and the
-    # packages passed, or had nothing to build. A failed asset leaves the release unsigned, and the
+    needs: [tag, binaries, authenticode, windows, msi, msi-authenticode, msi-attach, image, deb]
+    # Once every asset is attached: the binaries, the signed Windows binaries, the MSI, the image
+    # and the packages passed, or had nothing to build. A failed asset leaves the release unsigned, and the
     # draft unfit to publish anyway.
     if: >-
       always() && needs.tag.result == 'success' && needs.tag.outputs.sign == 'true'
       && (needs.binaries.result == 'success' || needs.binaries.result == 'skipped')
       && (needs.authenticode.result == 'success' || needs.authenticode.result == 'skipped')
       && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
+      && (needs.msi.result == 'success' || needs.msi.result == 'skipped')
+      && (needs.msi-authenticode.result == 'success' || needs.msi-authenticode.result == 'skipped')
+      && (needs.msi-attach.result == 'success' || needs.msi-attach.result == 'skipped')
       && (needs.image.result == 'success' || needs.image.result == 'skipped')
       && (needs.deb.result == 'success' || needs.deb.result == 'skipped')
     # A private or internal repository runs this on BuildPulse's runner, which has no egress
@@ -1056,7 +1250,7 @@ jobs:
 
   finish:
     name: Finish
-    needs: [tag, binaries, authenticode, windows, image, deb, checksums, sign, signature]
+    needs: [tag, binaries, authenticode, windows, msi, msi-authenticode, msi-attach, image, deb, checksums, sign, signature]
     # After the attaching jobs, whether they passed, failed or were skipped: merging moves only text.
     if: always() && needs.tag.result == 'success'
     # A private or internal repository runs this on BuildPulse's runner, which has no egress
