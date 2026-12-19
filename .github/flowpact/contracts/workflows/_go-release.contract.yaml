@@ -33,6 +33,17 @@ interface:
       required: false
   outputs: {}
 calls:
+  - job: authenticode
+    uses: .github/workflows/_authenticode.yml
+    with:
+      pattern: go-release-unsigned-*
+      signed: go-release-signed
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+    needs:
+      - binaries
+      - tag
   - job: deb
     uses: .github/workflows/_deb.yml
     with:
@@ -97,5 +108,13 @@ uses:
     with:
       mode: open
       prerelease: ${{ steps.tag.outputs.prerelease }}
+      token: ${{ steps.sts.outputs.token }}
+  - job: windows
+    step: '#6'
+    uses: .github/actions/attach
+    with:
+      path: ${{ steps.pack.outputs.archive }}
+      release-id: ${{ needs.tag.outputs.release-id }}
+      sbom: ${{ runner.temp }}/go-release-sbom/${{ matrix.archive }}.cdx.json
       token: ${{ steps.sts.outputs.token }}
 consumers: []

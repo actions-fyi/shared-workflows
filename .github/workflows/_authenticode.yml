@@ -1,0 +1,405 @@
+name: Authenticode
+# Signs Windows files, .exe, .dll and .msi, with the org's Certum code signing certificate, whose key
+# lives in Certum's SimplySign cloud and never leaves it. A release workflow uploads the files to
+# sign as artifacts earlier in the same run, calls this workflow, and downloads the signed files as
+# another artifact: _go-release.yml's Windows binaries, and later the MSI.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# SimplySign Desktop, Certum's client, logs in to the cloud key with the account's login and a
+# one-time code, and then offers the certificate in the user's certificate store, where signtool
+# signs with it like with any other. The code comes from OpenBao at secrets.actions.fyi: its TOTP
+# engine holds the SimplySign seed as the key certum, imported from the activation QR code, and
+# only returns the current code, never the seed. The login is that key's account name, which the
+# QR code carries. SimplySign Desktop takes both on its command line with /autologin, so nothing
+# types into its window. Certum doesn't document the switch.
+#
+# OpenBao trusts this file, not its callers. Its JWT role, authenticode-signing, accepts the job's
+# OIDC token only when all of these claims hold:
+# - job_workflow_ref names this file at a release of this repository: refs/tags/v*. A pull
+#   request's or a branch's copy gets nothing, and the file must keep this name and path.
+# - environment is release: the job runs in the caller's release environment, which admits only
+#   v* tags. Check Environment reads it before the login and stops unless the tag rule v* is its
+#   only deployment rule and it has required reviewers. Required reviewers exist on public
+#   repositories only, on the org's plan, so only a public repository can sign.
+# - ref is refs/tags/v* and ref_type is tag: the caller runs for a release tag, which the tag
+#   ruleset lets only release managers create, and never move or delete.
+# - repository_owner_id is actions-fyi's.
+# The role's only policy reads the current code and the key's account name, nothing else.
+#
+# Off a v* tag, the job installs SimplySign Desktop and finds signtool, and stops: there is no
+# test certificate, and no role that hands the code to anything but a release. Authenticode Test
+# runs it so in the merge queue, before a change to it merges; the first signing of a changed file
+# is the next release's.
+#
+# Because OpenBao trusts this file, the file alone decides where the token goes. The OpenBao
+# address, the JWT audience, the auth path and role, the TOTP mount and key, the SimplySign Desktop
+# version and its installer's hash are constants in the job's env, not inputs: a caller that could
+# set the address and the audience would receive an OIDC token the real role accepts.
+#
+# The caller chooses what is signed; that is the point. What keeps that safe is who can be a
+# caller: a release tag in a repository with a release environment, both gated by an org owner.
+# The job runs none of the caller's code: it only signs the files it's given.
+#
+# Every signature is verified before the files are uploaded: valid, by the certificate the login
+# offered, and timestamped by Certum's timestamp authority, so it outlives the certificate.
+#
+# A separate Cloudflare Access application may guard OpenBao; CF_ACCESS_CLIENT_ID and
+# CF_ACCESS_CLIENT_SECRET are its service token, sent to OpenBao only when both are set. They come
+# from the caller, so Check Configuration holds them to letters, digits, ".", "_" and "-": a value
+# with a line break could otherwise add a header of the caller's choosing to the login request.
+on:
+  workflow_call:
+    inputs:
+      pattern:
+        description: >-
+          A pattern of the names of artifacts, uploaded by the caller earlier in the same run, that
+          hold the files to sign. Their files are merged into one tree, so their paths must differ.
+          Every regular file in them is signed, and each must be a .exe, .dll or .msi.
+        type: string
+        required: true
+      signed:
+        description: The name of the artifact to upload the signed files as, at their paths.
+        type: string
+        required: true
+    secrets:
+      CF_ACCESS_CLIENT_ID:
+        description: The client ID of the Cloudflare Access service token in front of OpenBao.
+        required: false
+      CF_ACCESS_CLIENT_SECRET:
+        description: The client secret of the Cloudflare Access service token in front of OpenBao.
+        required: false
+    outputs:
+      signed:
+        description: The name of the artifact holding the signed files.
+        value: ${{ inputs.signed }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  sign:
+    name: Sign
+    # SimplySign Desktop and signtool run on Windows only.
+    runs-on: windows-2025
+    timeout-minutes: 20
+    # On a v* tag, the caller's release environment, limited to v* tags. deployment: false uses it
+    # for its protection rules without recording a deployment for every signing. On any other ref,
+    # no environment: nothing is signed there. Check Environment reads the same name.
+    environment:
+      name: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
+      deployment: false
+    permissions:
+      id-token: write # Request the OIDC token that OpenBao's authenticode-signing role checks
+    # The deployment, as constants; see the header.
+    env:
+      OPENBAO_ADDRESS: https://secrets.actions.fyi
+      OPENBAO_JWT_AUDIENCE: https://secrets.actions.fyi
+      OPENBAO_AUTH_PATH: github-actions
+      OPENBAO_ROLE: authenticode-signing
+      OPENBAO_TOTP_MOUNT: totp
+      OPENBAO_TOTP_KEY: certum
+      # The installer's SHA-256, as Certum serves it at files.certum.eu.
+      SIMPLYSIGN_VERSION: 9.4.5.95
+      SIMPLYSIGN_SHA256: 6309E8B46F1F4E786288E777AEF515A2C30D885165B71A21191E9941BADEBD6B
+      TIMESTAMP_URL: http://time.certum.pl
+    steps:
+      # The caller's secrets reach the script through env, never interpolated into it. Messages name
+      # a secret, never its value.
+      - name: Check Configuration
+        uses: actions/github-script@v9.0.0
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          SIGNED: ${{ inputs.signed }}
+        with:
+          script: |
+            const env = process.env;
+            for (const name of ['CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET']) {
+              if (env[name] && !/^[A-Za-z0-9._-]+$/.test(env[name])) {
+                core.setFailed(`The secret ${name} may only hold letters, digits, '.', '_' and '-'.`);
+              }
+            }
+            if (!env.CF_ACCESS_CLIENT_ID !== !env.CF_ACCESS_CLIENT_SECRET) {
+              core.setFailed('Only one of CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET is set. Set both to pass Cloudflare Access in front of OpenBao, or neither.');
+            }
+            if (!/^[A-Za-z0-9._-]+$/.test(env.SIGNED)) {
+              core.setFailed('signed must be an artifact name of letters, digits, ".", "_" and "-".');
+            }
+      # OpenBao's role trusts the release environment to hold the run back for a person and to
+      # admit only release tags, but the caller's admins set it up. Reads it through the API before
+      # the OIDC token is requested, and stops unless only the tag pattern v* may deploy to it and
+      # it has required reviewers. A public repository's environment needs no permission to read.
+      # On a v* tag only: nothing is signed on another ref.
+      - name: Check Environment
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/github-script@v9.0.0
+        env:
+          ENVIRONMENT: release
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const environment_name = process.env.ENVIRONMENT;
+            let environment;
+            try {
+              ({ data: environment } = await github.rest.repos.getEnvironment({ owner, repo, environment_name }));
+            } catch (error) {
+              core.setFailed(`Reading the environment ${environment_name} of ${owner}/${repo} failed: ${error.message}`);
+              return;
+            }
+            const problems = [];
+            if (environment.deployment_branch_policy?.custom_branch_policies !== true) {
+              problems.push('Deployment branches and tags must be "Selected branches and tags", with only the tag rule v*.');
+            } else {
+              const rules = (await github.paginate(github.rest.repos.listDeploymentBranchPolicies, { owner, repo, environment_name, per_page: 100 }))
+                .map((rule) => `${rule.type ?? 'branch'} ${rule.name}`);
+              if (rules.length !== 1 || rules[0] !== 'tag v*') {
+                problems.push(`Its deployment rules are "${rules.join('", "') || 'none'}"; the only rule must be the tag rule v*.`);
+              }
+            }
+            const reviewers = environment.protection_rules?.find((rule) => rule.type === 'required_reviewers')?.reviewers ?? [];
+            if (reviewers.length === 0) problems.push('It must have required reviewers.');
+            if (problems.length > 0) {
+              core.setFailed(`The environment ${environment_name} of ${owner}/${repo} isn't set up for releases. ${problems.join(' ')}`);
+            }
+      # From this run, with the runtime token: no permission is needed. Into a fresh, empty
+      # directory, so nothing but the artifacts' files is signed.
+      - name: Download Files
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: ${{ inputs.pattern }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/authenticode-files
+      - name: Check Files
+        id: files
+        uses: actions/github-script@v9.0.0
+        env:
+          FILES: ${{ runner.temp }}/authenticode-files
+          PATTERN: ${{ inputs.pattern }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const root = process.env.FILES;
+            const entries = fs.existsSync(root) ? fs.readdirSync(root, { recursive: true, withFileTypes: true }) : [];
+            const files = [];
+            for (const entry of entries) {
+              const file = path.relative(root, path.join(entry.parentPath, entry.name));
+              if (entry.isDirectory()) continue;
+              if (!entry.isFile()) {
+                core.setFailed(`The artifacts hold ${file}, which isn't a regular file.`);
+                return;
+              }
+              if (!/\.(exe|dll|msi)$/i.test(file)) {
+                core.setFailed(`The artifacts hold ${file}, which isn't a .exe, .dll or .msi.`);
+                return;
+              }
+              files.push(path.join(root, file));
+            }
+            if (files.length === 0) {
+              core.setFailed(`No artifact matching ${process.env.PATTERN} holds a file to sign.`);
+              return;
+            }
+            files.sort();
+            core.info(`To sign: ${files.map((file) => path.relative(root, file)).join(', ')}`);
+            core.setOutput('list', JSON.stringify(files));
+      # Certum's installer, pinned by its hash and checked to be signed by Asseco Data Systems, which
+      # runs Certum. signtool comes with the Windows SDK on the runner; the newest x64 one.
+      - name: Install SimplySign Desktop
+        id: tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Join-Path $env:RUNNER_TEMP "SimplySignDesktop-$env:SIMPLYSIGN_VERSION.msi"
+          Invoke-WebRequest -UseBasicParsing -OutFile $msi `
+            -Uri "https://files.certum.eu/software/SimplySignDesktop/Windows/$env:SIMPLYSIGN_VERSION/SimplySignDesktop-$env:SIMPLYSIGN_VERSION-64-bit-en.msi"
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $msi).Hash
+          if ($hash -ne $env:SIMPLYSIGN_SHA256) {
+            throw "The SimplySign Desktop installer has the SHA-256 $hash, not the pinned $env:SIMPLYSIGN_SHA256."
+          }
+          $signature = Get-AuthenticodeSignature -FilePath $msi
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Asseco Data Systems S\.A\.') {
+            throw "The SimplySign Desktop installer isn't validly signed by Asseco Data Systems: $($signature.Status)."
+          }
+          $install = Start-Process -FilePath msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+          if ($install.ExitCode -notin @(0, 3010)) {
+            throw "Installing SimplySign Desktop failed with msiexec exit code $($install.ExitCode)."
+          }
+          $simplysign = Join-Path $env:ProgramFiles 'Certum\SimplySign Desktop\SimplySignDesktop.exe'
+          if (-not (Test-Path $simplysign)) {
+            throw "SimplySign Desktop isn't at $simplysign after installing it."
+          }
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Where-Object { $_.Directory.Parent.Name -match '^\d+(\.\d+){3}$' } |
+            Sort-Object { [version]$_.Directory.Parent.Name } |
+            Select-Object -Last 1
+          if (-not $signtool) {
+            throw 'The runner has no x64 signtool from the Windows SDK.'
+          }
+          "simplysign=$simplysign" >> $env:GITHUB_OUTPUT
+          "signtool=$($signtool.FullName)" >> $env:GITHUB_OUTPUT
+          Write-Output "SimplySign Desktop $env:SIMPLYSIGN_VERSION at $simplysign; signtool at $($signtool.FullName)."
+      - name: Stop Off a Release Tag
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          Write-Output "::notice::$env:GITHUB_REF isn't a v* tag, so nothing is signed: SimplySign Desktop installed and signtool found."
+      # Logs in to OpenBao with the job's OIDC token, reads the key's account name and the current
+      # code, starts SimplySign Desktop with them, and revokes the OpenBao token, all in one step,
+      # so the token and the code never leave this script but for SimplySign Desktop's command line.
+      # Both are masked in case anything prints them. Certum refuses a code of a period whose code
+      # was tried already, so each of the three attempts waits for a new period with 15 seconds left.
+      # A refused login ends SimplySign Desktop; an accepted one keeps it running and puts the
+      # certificate into CurrentUser\My, which the step waits for.
+      - name: Log In to SimplySign
+        id: login
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/github-script@v9.0.0
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          SIMPLYSIGN: ${{ steps.tools.outputs.simplysign }}
+        with:
+          script: |
+            const { spawn, execFileSync } = require('node:child_process');
+            const env = process.env;
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const access = env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET
+              ? { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET }
+              : {};
+            let token = '';
+            const bao = async (method, route, body) => {
+              const response = await fetch(`${env.OPENBAO_ADDRESS}/v1/${route}`, {
+                method,
+                headers: { ...access, ...(token && { 'X-Vault-Token': token }), 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body),
+              });
+              const text = await response.text();
+              // OpenBao's own errors say what failed; Access answers with a page, which isn't printed.
+              let data = {};
+              try { data = text ? JSON.parse(text) : {}; } catch {}
+              if (!response.ok) {
+                for (const error of data.errors ?? []) core.info(`OpenBao: ${error}`);
+                throw new Error(`${method} ${route} failed with HTTP ${response.status}.`);
+              }
+              return data;
+            };
+            // The valid Certum code signing certificates with a private key in CurrentUser\My.
+            const certificates = () => JSON.parse(execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `
+              $now = Get-Date
+              @(Get-ChildItem Cert:\\CurrentUser\\My | Where-Object {
+                $_.HasPrivateKey -and $_.Issuer -match 'Certum' -and $_.NotBefore -le $now -and $_.NotAfter -gt $now -and
+                @($_.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq '1.3.6.1.5.5.7.3.3' }).Count -gt 0
+              } | ForEach-Object { $_.Thumbprint }) | ConvertTo-Json -AsArray`], { encoding: 'utf8' }) || '[]');
+
+            const jwt = await core.getIDToken(env.OPENBAO_JWT_AUDIENCE);
+            try {
+              const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role: env.OPENBAO_ROLE, jwt });
+              token = login.auth.client_token;
+              core.setSecret(token);
+            } catch (error) {
+              core.setFailed(Object.keys(access).length === 0
+                ? 'Logging in to OpenBao failed, and no Cloudflare Access service token was passed. Where Access guards OpenBao, pass the secrets CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET.'
+                : `Logging in to OpenBao failed: ${error.message}`);
+              return;
+            }
+
+            try {
+              const { data: key } = await bao('GET', `${env.OPENBAO_TOTP_MOUNT}/keys/${env.OPENBAO_TOTP_KEY}`);
+              const account = key.account_name ?? '';
+              const period = Number(key.period) || 30;
+              if (!account) {
+                core.setFailed(`OpenBao's TOTP key ${env.OPENBAO_TOTP_KEY} has no account name; import it from the SimplySign QR code's otpauth URI.`);
+                return;
+              }
+              core.setSecret(account);
+              let tried = -1;
+              for (let attempt = 1; attempt <= 3; attempt++) {
+                for (;;) {
+                  const now = Date.now() / 1000;
+                  const counter = Math.floor(now / period);
+                  const left = period - (now % period);
+                  if (counter > tried && left >= 15) {
+                    tried = counter;
+                    break;
+                  }
+                  await sleep((left + 1) * 1000);
+                }
+                const { data: { code } } = await bao('GET', `${env.OPENBAO_TOTP_MOUNT}/code/${env.OPENBAO_TOTP_KEY}`);
+                core.setSecret(code);
+                core.info(`Logging in to SimplySign, attempt ${attempt} of 3.`);
+                const simplysign = spawn(env.SIMPLYSIGN, ['/autologin', account, code], { detached: true, stdio: 'ignore' });
+                let exited = false;
+                simplysign.on('exit', () => { exited = true; });
+                simplysign.unref();
+                for (let waited = 0; waited < 60 && !exited; waited += 2) {
+                  await sleep(2000);
+                  const found = certificates();
+                  if (found.length > 1) {
+                    core.setFailed(`SimplySign offers several Certum code signing certificates: ${found.join(', ')}.`);
+                    return;
+                  }
+                  if (found.length === 1) {
+                    core.info(`SimplySign offers the certificate ${found[0]}.`);
+                    core.setOutput('thumbprint', found[0]);
+                    return;
+                  }
+                }
+                if (!exited) simplysign.kill();
+                core.info('SimplySign refused the login or offered no certificate.');
+              }
+              core.setFailed('Logging in to SimplySign failed three times. Check that OpenBao\'s code matches the SimplySign app.');
+            } finally {
+              await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+            }
+      # SHA-256 file digests, timestamped by Certum's RFC 3161 authority with SHA-256, so the
+      # signature stays valid after the certificate expires.
+      - name: Sign Files
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SIGNTOOL: ${{ steps.tools.outputs.signtool }}
+          THUMBPRINT: ${{ steps.login.outputs.thumbprint }}
+          FILES: ${{ steps.files.outputs.list }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @($env:FILES | ConvertFrom-Json)
+          & $env:SIGNTOOL sign /sha1 $env:THUMBPRINT /s My /fd sha256 /tr $env:TIMESTAMP_URL /td sha256 /v @files
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed with exit code $LASTEXITCODE."
+          }
+      # Each file's signature: valid under Windows' policy, by the certificate the login offered,
+      # and timestamped.
+      - name: Verify Signatures
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SIGNTOOL: ${{ steps.tools.outputs.signtool }}
+          THUMBPRINT: ${{ steps.login.outputs.thumbprint }}
+          FILES: ${{ steps.files.outputs.list }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($file in @($env:FILES | ConvertFrom-Json)) {
+            & $env:SIGNTOOL verify /pa /tw /q $file
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool doesn't verify the signature of $file."
+            }
+            $signature = Get-AuthenticodeSignature -FilePath $file
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:THUMBPRINT -or -not $signature.TimeStamperCertificate) {
+              throw "$file isn't validly signed and timestamped by the certificate $env:THUMBPRINT: $($signature.Status)."
+            }
+            Write-Output "Verified $file"
+          }
+      # Ends the SimplySign session, whatever happened before.
+      - name: Log Out of SimplySign
+        if: always() && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          Get-Process -Name SimplySignDesktop -ErrorAction SilentlyContinue | Stop-Process -Force
+      # overwrite: a re-run of a failed attempt uploads under the same name.
+      - name: Upload Signed Files
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ inputs.signed }}
+          path: ${{ runner.temp }}/authenticode-files
+          if-no-files-found: error
+          overwrite: true
