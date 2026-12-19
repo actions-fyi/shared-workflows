@@ -55,6 +55,16 @@ calls:
       version: ${{ needs.tag.outputs.version }}
     needs:
       - tag
+  - job: msi-authenticode
+    uses: .github/workflows/_authenticode.yml
+    with:
+      pattern: go-release-msi-unsigned-*
+      signed: go-release-msi-signed
+    secrets:
+      CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+    needs:
+      - msi
   - job: sign
     uses: .github/workflows/_gpg-sign.yml
     with:
@@ -93,6 +103,13 @@ uses:
     uses: .github/actions/attach
     with:
       path: ${{ steps.image.outputs.file }}
+      release-id: ${{ needs.tag.outputs.release-id }}
+      token: ${{ steps.sts.outputs.token }}
+  - job: msi-attach
+    step: '#4'
+    uses: .github/actions/attach
+    with:
+      path: ${{ steps.msi.outputs.file }}
       release-id: ${{ needs.tag.outputs.release-id }}
       token: ${{ steps.sts.outputs.token }}
   - job: signature

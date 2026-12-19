@@ -25,3 +25,8 @@ matrixShapes:
   # Its windows job takes the entries of that matrix that are signed, unchanged.
   .github/workflows/_go-release.yml#windows:
     keys: [name, package, binary, goos, goarch, goarm, stem, archive, signed]
+  # Its msi and msi-attach jobs take one entry per windows platform; see the same step.
+  .github/workflows/_go-release.yml#msi:
+    keys: [name, goarch, version, platform, file, executables]
+  .github/workflows/_go-release.yml#msi-attach:
+    keys: [name, goarch, version, platform, file, executables]
