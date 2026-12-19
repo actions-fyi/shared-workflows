@@ -1,0 +1,157 @@
+name: Deb Install
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and checks that a Debian package installs, upgrades and
+# uninstalls cleanly: the caller is a test workflow that built the package, _deb-test.yml for Go,
+# which calls it on pull requests and merge groups. It runs as part of the caller's run.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# It takes nothing but the packages, as an artifact of the caller's run: two .deb files of one
+# package at two versions, for the runner's architecture, amd64. It knows nothing of the language
+# or of what the package holds, so any build can call it.
+#
+# The job, with dpkg, as root, on a runner with systemd as PID 1, where the package isn't installed:
+# - Install: dpkg -i of the lower version, which must leave the package installed at that version,
+#   with every file matching the package's checksums (dpkg --verify).
+# - Upgrade: dpkg -i of the higher version over it, which must leave the package installed at the
+#   higher version, its files matching.
+# - Remove: dpkg -r, which must leave at most the package's conffiles, and none of its other files.
+# - Purge: dpkg -P, which must leave the package unknown to dpkg, and none of its files.
+# The maintainer scripts run at each step, as they would on a user's machine, so a script that
+# fails fails its step.
+#
+# dpkg doesn't install dependencies: a package that declares any needs them on the runner already.
+#
+# The job holds no permission: it reads the artifact with the run's own runtime token, so the
+# calling job needs to grant nothing.
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: >-
+          The name of an artifact of the caller's run that holds two .deb files of one package at
+          two versions, for amd64.
+        type: string
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  install:
+    name: Install, Upgrade and Remove
+    # x64, like the packages. A private or internal repository runs this on BuildPulse's runner,
+    # which has no egress firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/deb-install
+      - name: Check Packages
+        id: packages
+        env:
+          DIRECTORY: ${{ runner.temp }}/deb-install
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          shopt -s nullglob
+          files=("$DIRECTORY"/*.deb)
+          (( ${#files[@]} == 2 )) || fail "The artifact holds ${#files[@]} .deb files, not two."
+          first="$(dpkg-deb --field "${files[0]}" Package)"
+          second="$(dpkg-deb --field "${files[1]}" Package)"
+          [[ "$first" == "$second" ]] || fail "The artifact holds two packages, $first and $second, not one."
+          one="$(dpkg-deb --field "${files[0]}" Version)"
+          two="$(dpkg-deb --field "${files[1]}" Version)"
+          if dpkg --compare-versions "$one" lt "$two"; then
+            older="${files[0]}" newer="${files[1]}" from="$one" to="$two"
+          elif dpkg --compare-versions "$two" lt "$one"; then
+            older="${files[1]}" newer="${files[0]}" from="$two" to="$one"
+          else
+            fail "Both packages are version $one; build them at two versions."
+          fi
+          status="$(dpkg-query --show --showformat='${db:Status-Status}' "$first" 2>/dev/null || true)"
+          [[ -z "$status" || "$status" == not-installed ]] \
+            || fail "The runner already has $first ($status); the check needs a machine without it."
+          {
+            echo "package=$first"
+            echo "older=$older"
+            echo "newer=$newer"
+            echo "from=$from"
+            echo "to=$to"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::Installing $first $from, upgrading to $to, removing and purging it."
+      - name: Install
+        env:
+          PACKAGE: ${{ steps.packages.outputs.package }}
+          FILE: ${{ steps.packages.outputs.older }}
+          VERSION: ${{ steps.packages.outputs.from }}
+        run: |
+          sudo dpkg -i "$FILE"
+          status="$(dpkg-query --show --showformat='${db:Status-Status} ${Version}' "$PACKAGE")"
+          [[ "$status" == "installed $VERSION" ]] \
+            || { echo "::error::After dpkg -i, $PACKAGE is $status, not installed $VERSION."; exit 1; }
+          sudo dpkg --verify "$PACKAGE" \
+            || { echo "::error::The installed files of $PACKAGE $VERSION don't match its checksums."; exit 1; }
+      - name: Upgrade
+        env:
+          PACKAGE: ${{ steps.packages.outputs.package }}
+          FILE: ${{ steps.packages.outputs.newer }}
+          VERSION: ${{ steps.packages.outputs.to }}
+        run: |
+          sudo dpkg -i "$FILE"
+          status="$(dpkg-query --show --showformat='${db:Status-Status} ${Version}' "$PACKAGE")"
+          [[ "$status" == "installed $VERSION" ]] \
+            || { echo "::error::After the upgrade, $PACKAGE is $status, not installed $VERSION."; exit 1; }
+          sudo dpkg --verify "$PACKAGE" \
+            || { echo "::error::The upgraded files of $PACKAGE $VERSION don't match its checksums."; exit 1; }
+      - name: Remove
+        env:
+          PACKAGE: ${{ steps.packages.outputs.package }}
+          LIST: ${{ runner.temp }}/deb-install-files
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # The package's files, without its directories, which other packages may share.
+          while IFS= read -r path; do
+            [[ -d "$path" && ! -L "$path" ]] || echo "$path"
+          done < <(dpkg-query --listfiles "$PACKAGE") > "$LIST"
+          conffiles="$(dpkg-query --show --showformat='${Conffiles}\n' "$PACKAGE" | awk 'NF { print $1 }')"
+          sudo dpkg -r "$PACKAGE"
+          status="$(dpkg-query --show --showformat='${db:Status-Status}' "$PACKAGE" 2>/dev/null || true)"
+          [[ "$status" == config-files || "$status" == not-installed || -z "$status" ]] \
+            || fail "After dpkg -r, $PACKAGE is $status, not removed."
+          left=()
+          while IFS= read -r path; do
+            grep -qxF -- "$path" <<< "$conffiles" && continue
+            [[ -e "$path" || -L "$path" ]] && left+=("$path")
+          done < "$LIST"
+          (( ${#left[@]} == 0 )) || fail "dpkg -r left files of $PACKAGE behind: ${left[*]}"
+      - name: Purge
+        env:
+          PACKAGE: ${{ steps.packages.outputs.package }}
+          LIST: ${{ runner.temp }}/deb-install-files
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          sudo dpkg -P "$PACKAGE"
+          status="$(dpkg-query --show --showformat='${db:Status-Status}' "$PACKAGE" 2>/dev/null || true)"
+          [[ "$status" == not-installed || -z "$status" ]] || fail "After dpkg -P, $PACKAGE is $status, not purged."
+          left=()
+          while IFS= read -r path; do
+            [[ -e "$path" || -L "$path" ]] && left+=("$path")
+          done < "$LIST"
+          (( ${#left[@]} == 0 )) || fail "dpkg -P left files of $PACKAGE behind: ${left[*]}"
