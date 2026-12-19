@@ -393,9 +393,11 @@ jobs:
             exit 1
           }
           if [[ "$PLATFORMS" == '[]' && "$DEB" != true ]]; then
-            echo "binaries=[]" >> "$GITHUB_OUTPUT"
-            echo "windows=[]" >> "$GITHUB_OUTPUT"
-            echo "msi=[]" >> "$GITHUB_OUTPUT"
+            {
+              echo "binaries=[]"
+              echo "windows=[]"
+              echo "msi=[]"
+            } >> "$GITHUB_OUTPUT"
             echo "::notice::The custom property go-release-platforms names no platform, so no binaries are built."
             exit 0
           fi
@@ -440,9 +442,11 @@ jobs:
               || fail "The custom property go-release-features holds deb, but the root module has no command to package."
             [[ "$MSI" != true ]] \
               || fail "The custom property go-release-features holds msi, but the root module has no command to package."
-            echo "binaries=[]" >> "$GITHUB_OUTPUT"
-            echo "windows=[]" >> "$GITHUB_OUTPUT"
-            echo "msi=[]" >> "$GITHUB_OUTPUT"
+            {
+              echo "binaries=[]"
+              echo "windows=[]"
+              echo "msi=[]"
+            } >> "$GITHUB_OUTPUT"
             echo "::notice::The root module has no command to ship, so no binaries are built."
             exit 0
           fi
