@@ -23,7 +23,7 @@ interface:
       type: string
       required: false
       default: ''
-      description: The package of the root module the image is built from, as a directory such as ./cmd/server, when the custom property go-release-features holds image. Empty for the root package.
+      description: The package of the root module the image is built from, as a directory such as ./cmd/server, when the custom property go-release-features holds image. Empty for the one package the commands input names, or the root package when that is empty too.
   secrets:
     CF_ACCESS_CLIENT_ID:
       required: false
@@ -99,7 +99,7 @@ uses:
       release-id: ${{ needs.tag.outputs.release-id }}
       token: ${{ steps.sts.outputs.token }}
   - job: image
-    step: '#11'
+    step: '#12'
     uses: .github/actions/attach
     with:
       path: ${{ steps.image.outputs.file }}
