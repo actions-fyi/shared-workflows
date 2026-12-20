@@ -109,7 +109,8 @@ name: Release
 #     the root module outside internal directories, which the go command skips testdata, vendor, _
 #     and . directories and nested modules of by itself. The .deb packs the same commands.
 #   - GO_RELEASE_IMAGE, the image-package input: the package the image is built from. Without it,
-#     the root package.
+#     the one package GO_RELEASE_COMMANDS names, and the root package when that is empty too. The
+#     image job fails when GO_RELEASE_COMMANDS names several packages and GO_RELEASE_IMAGE is empty.
 # - The org's variable DOCKERHUB_USERNAME, the dockerhub-username input, and secret
 #   DOCKERHUB_TOKEN, a read-only access token of that Docker Hub account, which the template passes
 #   in: the image job logs in with them, so ko pulls a base image from Docker Hub within the
@@ -177,8 +178,8 @@ on:
       image-package:
         description: >-
           The package of the root module the image is built from, as a directory such as
-          ./cmd/server, when the custom property go-release-features holds image. Empty for the root
-          package.
+          ./cmd/server, when the custom property go-release-features holds image. Empty for the one
+          package the commands input names, or the root package when that is empty too.
         type: string
         required: false
         default: ''
@@ -927,10 +928,27 @@ jobs:
           go install "github.com/google/ko@$KO_VERSION"
           go install "github.com/google/go-containerregistry/cmd/crane@$CRANE_VERSION"
           echo "$GOBIN" >> "$GITHUB_PATH"
+      # The image-package input, else the one package the commands input names, else the root
+      # package. Several commands give no one package, so they need the image-package input.
+      - name: Choose Image Package
+        id: package
+        uses: actions/github-script@v9.0.0
+        env:
+          IMAGE_PACKAGE: ${{ inputs.image-package }}
+          COMMANDS: ${{ inputs.commands }}
+        with:
+          script: |
+            const image = process.env.IMAGE_PACKAGE.trim();
+            const commands = process.env.COMMANDS.split(/\s+/).filter(Boolean);
+            if (image === '' && commands.length > 1) {
+              core.setFailed(`The commands input names ${commands.length} packages, so name the image's package in the variable GO_RELEASE_IMAGE.`);
+              return;
+            }
+            core.setOutput('package', image || commands[0] || '.');
       - name: Find Image
         id: image
         env:
-          PACKAGE: ${{ inputs.image-package }}
+          PACKAGE: ${{ steps.package.outputs.package }}
           REPOSITORY: ${{ github.repository }}
           VERSION: ${{ needs.tag.outputs.version }}
         run: |
