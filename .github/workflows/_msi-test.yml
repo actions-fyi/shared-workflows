@@ -1,0 +1,241 @@
+name: Test MSI
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and tests a Go repository's MSI before a change merges: the
+# caller is msi.yml of actions-fyi/ruleset-workflows, the org ruleset workflow for the repositories
+# whose custom property go-release-features holds msi, on pull requests and merge groups. Releases
+# build the MSI with _go-release.yml; this builds it the same way, so a change that breaks the
+# installer fails before it reaches a tag. It runs as part of the caller's run, in the target
+# repository's context.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# The jobs:
+# - Build builds the commands for windows/amd64 as _go-release.yml's binaries job does, with
+#   -trimpath, CGO_ENABLED=0 and -ldflags "-s -w", into one directory under their binary names, and
+#   builds the repository's WiX project in packaging/msi twice with the MSBuild properties
+#   _go-release.yml's MSI job passes (see there): ProductVersion 0.0.1 and 0.0.2, so the MSI can be
+#   upgraded, BinariesDir that directory, and InstallerPlatform x64. The executables aren't signed:
+#   only a release signs. They also get the build tag servicetest, which a repository can give
+#   files of test hooks that its round trip needs in the installed binary; without such files, the
+#   binary is the release's. Both MSIs go into one artifact.
+# - Install calls _msi-install.yml, the sibling at this workflow's own tag, with only that
+#   artifact: it installs 0.0.1, upgrades to 0.0.2 and uninstalls it, and checks what Windows
+#   Installer reports after each step.
+# - Service Test runs the repository's own round trip against the same two MSIs, where it has one:
+#   a test TestServiceRoundTrip in a test file built only with the servicetest tag, such as
+#   //go:build windows && servicetest. Build finds the packages whose tests change with that tag;
+#   each runs go test -tags servicetest -run '^TestServiceRoundTrip$' as the runner's elevated
+#   administrator, with SERVICETEST_MSI set to the 0.0.1 MSI and SERVICETEST_MSI_UPGRADE to the
+#   0.0.2 one. A package with servicetest files but no such test fails the job. Where no package has
+#   any, the job is skipped.
+#
+# The commands are those of the commands input, the repository's variable GO_RELEASE_COMMANDS that
+# the caller passes in, as for releases; without it, every package main of the root module outside
+# internal directories.
+#
+# The calling job must grant what the jobs below declare, or the call fails before anything runs:
+#   contents: read      # check the repository out
+on:
+  workflow_call:
+    inputs:
+      commands:
+        description: >-
+          The packages of the root module the MSI installs, as directories such as ./cmd/app,
+          separated by spaces. Empty for every package main outside internal directories.
+        type: string
+        required: false
+        default: ''
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build
+    # WiX builds on Windows only.
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read # Check the repository out
+    outputs:
+      older: ${{ steps.msi.outputs.older }}
+      newer: ${{ steps.msi.outputs.newer }}
+      servicetest: ${{ steps.servicetest.outputs.packages }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # go list reads the module's packages; it builds and runs nothing. The commands are checked
+      # against a strict pattern, as _go-release.yml checks them. A package's directory is its
+      # import path below the module's, which is the same on every runner.
+      - name: Find Commands
+        id: commands
+        env:
+          COMMANDS: ${{ inputs.commands }}
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          module="$(go list -m)" || fail "go list couldn't read the root module."
+          mains="$(go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./...)" \
+            || fail "go list couldn't load the root module's packages."
+          declare -A known
+          while read -r path; do
+            [[ -n "$path" ]] && known[".${path#"$module"}"]=1
+          done <<< "$mains"
+          selected=()
+          if [[ -n "$COMMANDS" ]]; then
+            for command in $COMMANDS; do
+              command="${command%/}"
+              [[ "$command" =~ ^\.(/[A-Za-z0-9._-]+)*$ && ! "$command" =~ /\.\.?(/|$) ]] \
+                || fail "The commands input holds $command, which isn't a directory such as ./cmd/app."
+              [[ -n "${known[$command]:-}" ]] \
+                || fail "The commands input holds $command, which isn't a package main of the root module."
+              selected+=("$command")
+            done
+          else
+            for command in "${!known[@]}"; do
+              [[ "$command" =~ (^|/)internal(/|$) ]] && continue
+              [[ "$command" =~ ^\.(/[A-Za-z0-9._-]+)*$ ]] \
+                || fail "The package main in $command has a path outside letters, digits and . _ -; name the commands in the variable GO_RELEASE_COMMANDS."
+              selected+=("$command")
+            done
+          fi
+          (( ${#selected[@]} > 0 )) || fail "The root module has no command to install."
+          echo "commands=$(printf '%s\n' "${selected[@]}" | sort | paste -sd ' ')" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          COMMANDS: ${{ steps.commands.outputs.commands }}
+          BINARIES: ${{ runner.temp }}\msi-test-binaries
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p "$BINARIES"
+          # shellcheck disable=SC2086 # Checked directories, one per word.
+          go build -trimpath -tags servicetest -ldflags "-s -w" -o "$BINARIES/" $COMMANDS
+          ls -l "$BINARIES"
+      # The repository's project in packaging/msi, as _go-release.yml's MSI job builds it. The .NET
+      # SDK comes with the runner, and restores the WiX SDK from NuGet.
+      - name: Build MSIs
+        id: msi
+        shell: pwsh
+        env:
+          BINARIES: ${{ runner.temp }}\msi-test-binaries
+          OUTPUT: ${{ runner.temp }}\msi-test
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $projects = @(Get-ChildItem -Path packaging/msi -Filter *.wixproj -File -ErrorAction SilentlyContinue)
+          if ($projects.Count -ne 1) {
+            throw "packaging/msi must hold exactly one .wixproj, not $($projects.Count)."
+          }
+          New-Item -ItemType Directory -Force -Path $env:OUTPUT | Out-Null
+          foreach ($version in '0.0.1', '0.0.2') {
+            $build = Join-Path $env:RUNNER_TEMP "msi-test-build-$version"
+            dotnet build $projects[0].FullName -c Release --no-incremental -o $build `
+              "-p:ProductVersion=$version" "-p:BinariesDir=$env:BINARIES" "-p:InstallerPlatform=x64"
+            if ($LASTEXITCODE -ne 0) {
+              throw "dotnet build of packaging/msi/$($projects[0].Name) failed with exit code $LASTEXITCODE."
+            }
+            $msis = @(Get-ChildItem -Path $build -Filter *.msi -File)
+            if ($msis.Count -ne 1) {
+              throw "The build wrote $($msis.Count) .msi files, not one."
+            }
+            $file = "$($env:REPOSITORY_NAME)_$($version)_windows_amd64.msi"
+            Copy-Item -LiteralPath $msis[0].FullName -Destination (Join-Path $env:OUTPUT $file)
+            $key = if ($version -eq '0.0.1') { 'older' } else { 'newer' }
+            "$key=$file" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Output "Built $file."
+          }
+      # The packages whose test files differ with the servicetest tag, for Windows. go list reads
+      # them; it builds and runs nothing.
+      - name: Find Service Tests
+        id: servicetest
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          format='{{.ImportPath}} {{join .TestGoFiles ","}} {{join .XTestGoFiles ","}}'
+          without="$(go list -f "$format" ./... | sort)"
+          with="$(go list -tags servicetest -f "$format" ./... | sort)"
+          packages="$(comm -13 <(echo "$without") <(echo "$with") | cut -d' ' -f1 | paste -sd ' ')"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          if [[ -n "$packages" ]]; then
+            echo "::notice::Service round trips in: $packages"
+          else
+            echo "::notice::No package has tests built with the servicetest tag, so Service Test is skipped."
+          fi
+      - name: Upload MSIs
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: msi-test-packages
+          path: ${{ runner.temp }}\msi-test
+          if-no-files-found: error
+          overwrite: true
+
+  install:
+    name: Install
+    needs: build
+    permissions: {}
+    uses: $/.github/workflows/_msi-install.yml
+    with:
+      artifact: msi-test-packages
+
+  servicetest:
+    name: Service Test
+    needs: build
+    if: needs.build.outputs.servicetest != ''
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read # Check the repository out
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Download MSIs
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: msi-test-packages
+          path: ${{ runner.temp }}\msi-test
+      # The runner's user is an elevated administrator, which the round trip needs to install.
+      - name: Service Round Trip
+        env:
+          PACKAGES: ${{ needs.build.outputs.servicetest }}
+          SERVICETEST_MSI: ${{ runner.temp }}\msi-test\${{ needs.build.outputs.older }}
+          SERVICETEST_MSI_UPGRADE: ${{ runner.temp }}\msi-test\${{ needs.build.outputs.newer }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          for package in $PACKAGES; do
+            log="$(mktemp)"
+            echo "::group::$package"
+            status=0
+            go test -tags servicetest -run '^TestServiceRoundTrip$' -count=1 -v -timeout 15m "$package" 2>&1 \
+              | tee "$log" || status=$?
+            echo "::endgroup::"
+            (( status == 0 )) || fail "The service round trip of $package failed."
+            ! grep -q '^testing: warning: no tests to run' "$log" \
+              || fail "$package has tests built with the servicetest tag, but no TestServiceRoundTrip."
+          done
