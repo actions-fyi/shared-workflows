@@ -76,7 +76,7 @@ permissions: {}
 env:
   # Packages and pushes the charts, as _helm.yml tests them.
   # renovate: datasource=github-releases depName=helm/helm
-  HELM_VERSION: v3.22.2
+  HELM_VERSION: v4.3.3
 
 defaults:
   run:
