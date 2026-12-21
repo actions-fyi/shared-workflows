@@ -1,0 +1,169 @@
+name: Test Helm
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and tests a repository's Helm charts before a change merges:
+# chart-testing's ct lint, then ct install on a kind cluster. Workflows in other repositories,
+# ruleset workflows included, call it by full path and tag on pull_request and merge_group: in a
+# ruleset workflow, GitHub resolves `$/` against the target repository, where this file doesn't
+# exist. This repository's own helm.yml calls it with `$/`. It runs as part of the caller's run, in
+# the target repository's context. _helm-release.yml releases the same charts.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# Callers can't filter by paths: a ruleset ignores paths filters, and a required check that never
+# runs would block merging. So the workflow always runs, and Find Charts decides whether there is
+# anything to test. Without a chart, Lint and Install is skipped and the run still succeeds,
+# because Find Charts does.
+#
+# The jobs:
+# - Find Charts reads the chart directories of the chart-dirs input through GitHub's API, at the
+#   commit the run tests, without checking anything out or running anything: a chart is a directory
+#   directly inside one of them that holds a Chart.yaml, as for chart-testing. A chart directory
+#   that doesn't exist holds no chart.
+# - Lint and Install tests every chart it found, not only the ones the change touches, so the job
+#   needs no history of the target branch:
+#   - ct lint runs yamllint, yamale against chart-testing's chart schema, and helm lint --strict,
+#     once with each ci/*-values.yaml file of the chart, or with its values.yaml when it has none. It
+#     doesn't check that the chart's version was bumped, since _helm-release.yml takes the version
+#     from the release's tag, nor that the maintainers are GitHub users.
+#   - ct install installs each chart on a kind cluster, as often as ct lint lints it, each time
+#     into a namespace of its own, waits until its resources are ready, runs its helm tests, and
+#     uninstalls it. A chart that needs an image or a value only the cluster it's written for has
+#     gets them from a ci/*-values.yaml file.
+#
+# Helm is HELM_VERSION below, verified against its published checksum. ct, with yamllint and yamale,
+# is chart-testing-action's version, which verifies ct's Sigstore bundle. kind and its node image
+# are kind-action's version.
+#
+# On a public repository the jobs run on the firewall runner, whose policy is the repository's
+# .github/egress-firewall.yaml: in enforce mode, it must allow the hosts Helm, chart-testing, kind
+# and the charts' images and dependencies are downloaded from, which a run's firewall-decisions
+# artifact in log mode lists.
+#
+# The calling job must grant what the jobs below declare, or the call fails before anything runs:
+#   contents: read # find the charts, and check the repository out
+on:
+  workflow_call:
+    inputs:
+      chart-dirs:
+        description: >-
+          The directories that hold the charts, each chart in a directory of its own directly
+          inside one of them, separated by spaces.
+        type: string
+        required: false
+        default: charts
+
+permissions: {}
+
+env:
+  # Lints and installs the charts. Helm 3, which chart-testing is built and tested with.
+  # renovate: datasource=github-releases depName=helm/helm
+  HELM_VERSION: v3.22.2
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  charts:
+    name: Find Charts
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read # Read the chart directories
+    outputs:
+      charts: ${{ steps.charts.outputs.charts }}
+    steps:
+      # The chart directories are checked against a strict pattern, and so are the charts' paths, so
+      # they are safe in ct's comma-separated --charts list and in the shell.
+      - name: Find Charts
+        id: charts
+        uses: actions/github-script@v9.0.0
+        env:
+          CHART_DIRS: ${{ inputs.chart-dirs }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const ref = context.sha;
+            const valid = (path) => /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(path)
+              && !path.split('/').some((part) => part === '.' || part === '..');
+            const read = async (path) => {
+              try {
+                return (await github.rest.repos.getContent({ owner, repo, path, ref })).data;
+              } catch (error) {
+                if (error.status === 404) return null;
+                throw error;
+              }
+            };
+            const charts = [];
+            for (let dir of process.env.CHART_DIRS.split(/\s+/).filter(Boolean)) {
+              dir = dir.replace(/^\.\//, '').replace(/\/+$/, '');
+              if (!valid(dir)) {
+                core.setFailed(`The chart-dirs input holds ${dir}, which isn't a relative directory of letters, digits and . _ / -.`);
+                return;
+              }
+              const entries = await read(dir);
+              if (!Array.isArray(entries)) {
+                core.notice(`${dir} isn't a directory of the repository, so it holds no chart.`);
+                continue;
+              }
+              for (const entry of entries.filter((entry) => entry.type === 'dir')) {
+                const chart = `${dir}/${entry.name}`;
+                const file = await read(`${chart}/Chart.yaml`);
+                if (file === null || Array.isArray(file) || file.type !== 'file') continue;
+                if (!valid(chart)) {
+                  core.setFailed(`The chart ${chart} has a path outside letters, digits and . _ / -.`);
+                  return;
+                }
+                charts.push(chart);
+              }
+            }
+            charts.sort();
+            if (charts.length === 0) {
+              core.notice('No chart directory holds a chart, so Lint and Install is skipped.');
+            } else {
+              core.notice(`Charts: ${charts.join(', ')}`);
+            }
+            core.setOutput('charts', charts.join(','));
+
+  test:
+    name: Lint and Install
+    needs: charts
+    if: needs.charts.outputs.charts != ''
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall: 2 vCPUs there, for the kind cluster.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-2x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 30
+    # The group holds the commit, so only a job of the same commit is cancelled, such as an attempt
+    # a re-run replaces. Older pushes' runs are the caller's to cancel, with a workflow-level
+    # concurrency group, as helm.yml of this repository does.
+    concurrency:
+      group: helm-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.chart-dirs }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # Check the repository out
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Helm
+        uses: azure/setup-helm@v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+          checksum-policy: required
+      - name: Set up chart-testing
+        uses: helm/chart-testing-action@v2.9.0
+      - name: Lint Charts
+        env:
+          CHARTS: ${{ needs.charts.outputs.charts }}
+        run: |
+          ct lint --charts "$CHARTS" --check-version-increment=false --validate-maintainers=false \
+            --helm-lint-extra-args=--strict --github-groups
+      - name: Create Cluster
+        uses: helm/kind-action@v1.15.2
+      - name: Install Charts
+        env:
+          CHARTS: ${{ needs.charts.outputs.charts }}
+        run: ct install --charts "$CHARTS" --github-groups

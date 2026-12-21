@@ -1,0 +1,273 @@
+name: Release Helm
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and releases a repository's Helm charts once the release manager
+# published a release: the caller runs it on release: published, by full path and tag, as the org's
+# template distribute.yml runs _distribute.yml. It runs as part of the caller's run, in the released
+# repository's context. _helm.yml tests the same charts on pull requests.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# Every chart goes to the org's one chart namespace, oci://ghcr.io/<owner>/charts, as
+# ghcr.io/<owner>/charts/<chart>:<version>, so a cluster needs that one registry for the charts of
+# every repository. The chart is the name in its Chart.yaml, the version the release's tag without
+# its v. Users install it with
+#   helm install <release> oci://ghcr.io/<owner>/charts/<chart> --version <version>
+# A tag with a -prerelease suffix makes a prerelease version, which Helm picks for a version range
+# only with --devel.
+#
+# The jobs:
+# - Find Charts checks the release's tag and finds the charts, through GitHub's API, without
+#   checking anything out or running anything:
+#   - The tag is vMAJOR.MINOR.PATCH, optionally with a -prerelease suffix, as _go-release.yml
+#     requires. Build metadata (+...) isn't allowed: an OCI tag can't hold a +.
+#   - The tagged commit is reachable from the default branch, so a tag on a branch nobody reviewed
+#     releases nothing.
+#   - A chart is a directory directly inside one of the chart-dirs input's directories that holds a
+#     Chart.yaml, as _helm.yml finds them. Without a chart, Chart is skipped and the run succeeds.
+# - Chart, one job per chart, at the tag: builds the chart's dependencies from its Chart.lock,
+#   packages it with the tag's version, and as its appVersion the tag itself, unless the
+#   app-version input is false, so a chart that deploys the repository's image gets the image tag
+#   _distribute.yml gives it. It pushes the package to the namespace, and attests its provenance
+#   in the registry, next to the chart, so users verify it with
+#     gh attestation verify oci://ghcr.io/<owner>/charts/<chart>:<version> --owner <owner>
+#
+# A chart's package belongs to the repository that pushed it first: a package a workflow's
+# GITHUB_TOKEN creates takes the visibility and permissions of the workflow's repository, which
+# gets admin access to it, and another repository's workflows can push to it only once the
+# package's settings grant that repository access. So each chart is released from its own
+# repository, two repositories can't release charts of the same name, and a chart that moves to
+# another repository needs its package's access changed first. A re-run pushes the version again,
+# replacing the earlier push.
+#
+# Helm is HELM_VERSION below, the version _helm.yml tests with, verified against its published
+# checksum.
+#
+# Tokens:
+# - GITHUB_TOKEN holds contents: read, and packages: write in Chart, which pushes the chart to the
+#   GitHub Container Registry.
+# - The OIDC token signs the attestations with Sigstore, keyless.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   contents: read      # compare the tag with the default branch, find the charts, check out
+#   packages: write     # push the charts
+#   id-token: write     # sign the attestations
+#   attestations: write # store the attestations
+on:
+  workflow_call:
+    inputs:
+      chart-dirs:
+        description: >-
+          The directories that hold the charts, each chart in a directory of its own directly
+          inside one of them, separated by spaces.
+        type: string
+        required: false
+        default: charts
+      app-version:
+        description: >-
+          Whether to set each chart's appVersion to the release's tag. False keeps the appVersion
+          of its Chart.yaml, for a chart of an application released elsewhere.
+        type: boolean
+        required: false
+        default: true
+
+permissions: {}
+
+env:
+  # Packages and pushes the charts, as _helm.yml tests them.
+  # renovate: datasource=github-releases depName=helm/helm
+  HELM_VERSION: v3.22.2
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  charts:
+    name: Find Charts
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read # Compare the tag with the default branch, and read the chart directories
+    outputs:
+      charts: ${{ steps.charts.outputs.charts }}
+      version: ${{ steps.charts.outputs.version }}
+    steps:
+      # The chart directories are checked against a strict pattern, and so are the charts' paths, so
+      # they are safe in the matrix and the shell.
+      - name: Find Charts
+        id: charts
+        uses: actions/github-script@v9.0.0
+        env:
+          CHART_DIRS: ${{ inputs.chart-dirs }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const ref = context.sha;
+            const tag = context.ref.replace(/^refs\/tags\//, '');
+            if (!context.ref.startsWith('refs/tags/')) {
+              core.setFailed(`This workflow releases tags; it ran on ${context.ref}.`);
+              return;
+            }
+            const number = '(0|[1-9][0-9]*)';
+            const identifier = '(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)';
+            if (!new RegExp(`^v${number}\\.${number}\\.${number}(-${identifier}(\\.${identifier})*)?$`).test(tag)) {
+              core.setFailed(`The tag ${tag} isn't vMAJOR.MINOR.PATCH with an optional -prerelease suffix.`);
+              return;
+            }
+            const branch = process.env.DEFAULT_BRANCH;
+            const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+              owner, repo, basehead: `${branch}...${ref}`, per_page: 1,
+            });
+            if (comparison.status !== 'identical' && comparison.status !== 'behind') {
+              core.setFailed(`${tag} points at ${ref}, which isn't on the default branch ${branch}.`);
+              return;
+            }
+
+            const valid = (path) => /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(path)
+              && !path.split('/').some((part) => part === '.' || part === '..');
+            const read = async (path) => {
+              try {
+                return (await github.rest.repos.getContent({ owner, repo, path, ref })).data;
+              } catch (error) {
+                if (error.status === 404) return null;
+                throw error;
+              }
+            };
+            const charts = [];
+            for (let dir of process.env.CHART_DIRS.split(/\s+/).filter(Boolean)) {
+              dir = dir.replace(/^\.\//, '').replace(/\/+$/, '');
+              if (!valid(dir)) {
+                core.setFailed(`The chart-dirs input holds ${dir}, which isn't a relative directory of letters, digits and . _ / -.`);
+                return;
+              }
+              const entries = await read(dir);
+              if (!Array.isArray(entries)) {
+                core.notice(`${dir} isn't a directory of the repository at ${tag}, so it holds no chart.`);
+                continue;
+              }
+              for (const entry of entries.filter((entry) => entry.type === 'dir')) {
+                const chart = `${dir}/${entry.name}`;
+                const file = await read(`${chart}/Chart.yaml`);
+                if (file === null || Array.isArray(file) || file.type !== 'file') continue;
+                if (!valid(chart)) {
+                  core.setFailed(`The chart ${chart} has a path outside letters, digits and . _ / -.`);
+                  return;
+                }
+                charts.push(chart);
+              }
+            }
+            charts.sort();
+            if (charts.length === 0) {
+              core.notice(`No chart directory holds a chart at ${tag}, so nothing is released.`);
+            } else {
+              core.notice(`Releasing ${charts.join(', ')} as ${tag.slice(1)}.`);
+            }
+            core.setOutput('charts', JSON.stringify(charts));
+            core.setOutput('version', tag.slice(1));
+
+  chart:
+    name: Chart (${{ matrix.chart }})
+    needs: charts
+    if: needs.charts.outputs.charts != '[]'
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 15
+    # A re-run of the same release waits for an attempt still pushing, rather than cancel it.
+    concurrency:
+      group: helm-release-${{ github.ref }}-${{ github.sha }}-${{ matrix.chart }}
+      cancel-in-progress: false
+    permissions:
+      contents: read # Check the repository out
+      packages: write # Push the chart to the GitHub Container Registry
+      id-token: write # Sign the attestation
+      attestations: write # Store the attestation
+    strategy:
+      fail-fast: false
+      matrix:
+        chart: ${{ fromJSON(needs.charts.outputs.charts) }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Helm
+        uses: azure/setup-helm@v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+          checksum-policy: required
+      - name: Package Chart
+        id: package
+        env:
+          CHART: ${{ matrix.chart }}
+          VERSION: ${{ needs.charts.outputs.version }}
+          TAG: ${{ github.ref_name }}
+          APP_VERSION: ${{ inputs.app-version }}
+          OUTPUT: ${{ runner.temp }}/chart
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          helm dependency build "$CHART" || fail "helm couldn't build the dependencies of $CHART."
+          args=(--version "$VERSION" --destination "$OUTPUT")
+          [[ "$APP_VERSION" == true ]] && args+=(--app-version "$TAG")
+          mkdir -p "$OUTPUT"
+          helm package "$CHART" "${args[@]}" || fail "helm couldn't package $CHART."
+          files=("$OUTPUT"/*.tgz)
+          (( ${#files[@]} == 1 )) && [[ -f "${files[0]}" ]] || fail "helm didn't write exactly one package."
+          file="${files[0]}"
+          name="$(basename "$file")"
+          name="${name%-"$VERSION".tgz}"
+          [[ "$name" =~ ^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$ ]] \
+            || fail "The chart's name $name isn't lower-case letters, digits and . _ -, as an OCI repository needs."
+          {
+            echo "file=$file"
+            echo "name=$name"
+          } >> "$GITHUB_OUTPUT"
+      - name: Log in to Registry
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: helm registry login ghcr.io --username "$ACTOR" --password-stdin <<< "$TOKEN"
+      - name: Push Chart
+        id: push
+        env:
+          FILE: ${{ steps.package.outputs.file }}
+          NAME: ${{ steps.package.outputs.name }}
+          VERSION: ${{ needs.charts.outputs.version }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          namespace="ghcr.io/${OWNER,,}/charts"
+          # helm reports the pushed reference and digest on stderr.
+          output="$(helm push "$FILE" "oci://$namespace" 2>&1)" || {
+            echo "$output"
+            fail "helm couldn't push $NAME $VERSION to $namespace."
+          }
+          echo "$output"
+          grep -qxF "Pushed: $namespace/$NAME:$VERSION" <<< "$output" \
+            || fail "helm didn't report $namespace/$NAME:$VERSION as pushed."
+          digest="$(sed -n 's/^Digest: //p' <<< "$output")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "helm didn't report the pushed chart's digest."
+          {
+            echo "name=$namespace/$NAME"
+            echo "digest=$digest"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::Pushed $namespace/$NAME:$VERSION@$digest."
+      - name: Attest Chart
+        uses: actions/attest@v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          # A storage record needs artifact-metadata: write, which no job holds; without it,
+          # actions/attest only warns.
+          create-storage-record: false

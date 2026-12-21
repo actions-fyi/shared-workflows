@@ -1,0 +1,39 @@
+name: Test Helm
+# This repository's caller of its own shared workflow _helm.yml, which holds the check; see there.
+# It calls the sibling with `$/`, so a pull request runs its own version of it. The org ruleset
+# doesn't run in this repository, so this caller covers its pull requests and merge groups.
+#
+# This repository has no chart of its own, so the calls test the workflow's paths:
+# - No Chart checks the default chart directory, charts, which doesn't exist here: Lint and
+#   Install is skipped and the call passes.
+# - Chart Fixture checks .github/fixtures/helm, which holds one chart, fixture, with a ci/ values
+#   file: ct lint and ct install on kind run.
+on:
+  pull_request:
+  merge_group:
+
+permissions: {}
+
+# A newer push to a pull request cancels the whole run of the previous one when it starts; the jobs
+# of _helm.yml cancel only jobs of their own commit. Every other run gets a group of its own, so a
+# merge group's run is never cancelled.
+concurrency:
+  group: test-helm-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  no-chart:
+    name: No Chart
+    # What the jobs of _helm.yml declare; a called job can't get more.
+    permissions:
+      contents: read # Find the charts, and check the repository out
+    uses: $/.github/workflows/_helm.yml
+
+  fixture:
+    name: Chart Fixture
+    # What the jobs of _helm.yml declare; a called job can't get more.
+    permissions:
+      contents: read # Find the charts, and check the repository out
+    uses: $/.github/workflows/_helm.yml
+    with:
+      chart-dirs: .github/fixtures/helm

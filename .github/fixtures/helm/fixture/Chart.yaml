@@ -1,0 +1,6 @@
+apiVersion: v2
+name: fixture
+description: The chart that this repository's helm.yml checks with _helm.yml.
+type: application
+version: 0.0.0
+appVersion: v0.0.0

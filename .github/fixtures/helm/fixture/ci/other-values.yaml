@@ -1,0 +1,2 @@
+# ct install installs the chart once for each file in ci/.
+greeting: goodbye
