@@ -417,6 +417,26 @@ remotes:
       comment: {}
     outputs:
       - autofix_started
+  azure/setup-helm@v5.1.0:
+    sha: 2f5e7bc67f1f9972ab16657bb795f36d8f04de0e
+    kind: action
+    using: node24
+    inputs:
+      version:
+        default: latest
+      version-file: {}
+      token:
+        default: ${{ github.token }}
+      downloadBaseURL:
+        default: https://get.helm.sh
+      downloadBaseURLFallback:
+        default: ''
+      checksum-policy:
+        default: auto
+      latest-fallback:
+        default: 'true'
+    outputs:
+      - helm-path
   ciatlas/flowpact@v0.29.3:
     sha: 3d64145b1cfcca99c153ab148b0fc50467cd46df
     kind: action
@@ -592,6 +612,60 @@ remotes:
     outputs:
       - sarif-id
       - sarif-ids
+  helm/chart-testing-action@v2.9.0:
+    sha: 720270857a28afd41e2426521a7801db09e9b510
+    kind: action
+    using: composite
+    inputs:
+      verify_blob:
+        default: 'true'
+      version:
+        default: 3.15.0
+      yamllint_version:
+        default: 1.33.0
+      yamale_version:
+        default: 6.0.0
+      uv_version:
+        default: latest
+      github_token:
+        default: ${{ github.token }}
+      lint_config:
+        default: ''
+  helm/kind-action@v1.15.2:
+    sha: ea822c7bf1874f08e5a491df991c228edffc3376
+    kind: action
+    using: node24
+    inputs:
+      version:
+        default: v0.33.0
+      version_file: {}
+      config: {}
+      kubeconfig: {}
+      node_image: {}
+      cluster_name:
+        default: chart-testing
+      wait:
+        default: 60s
+      verbosity:
+        default: '0'
+      kubectl_version:
+        default: v1.37.1
+      registry:
+        default: 'false'
+      registry_image:
+        default: registry:2
+      registry_name:
+        default: kind-registry
+      registry_port:
+        default: '5000'
+      registry_enable_delete:
+        default: 'false'
+      install_only:
+        default: 'false'
+      ignore_failed_clean:
+        default: 'false'
+      cloud_provider:
+        default: 'false'
   kjanat/actionlint@v1.17.1:
     sha: 220b76cfa568e00ed8b3c476898f849a722b88e2
     kind: action
