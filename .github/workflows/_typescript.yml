@@ -147,7 +147,7 @@ env:
   PNPM_VERSION: 12.30.1
   # Compares the exported API of a published library; see API level at the top.
   # renovate: datasource=npm depName=semver-checks
-  SEMVER_CHECKS_VERSION: 0.17.2
+  SEMVER_CHECKS_VERSION: 0.18.0
 
 defaults:
   run:
