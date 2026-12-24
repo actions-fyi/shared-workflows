@@ -229,11 +229,15 @@ jobs:
             echo "file=$file"
             echo "name=$name"
           } >> "$GITHUB_OUTPUT"
+      # Into Docker's config rather than Helm's own: actions/attest reads only that one, and helm
+      # push falls back to it.
       - name: Log in to Registry
         env:
           TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
-        run: helm registry login ghcr.io --username "$ACTOR" --password-stdin <<< "$TOKEN"
+        run: |
+          helm registry login ghcr.io --registry-config "$HOME/.docker/config.json" \
+            --username "$ACTOR" --password-stdin <<< "$TOKEN"
       - name: Push Chart
         id: push
         env:
