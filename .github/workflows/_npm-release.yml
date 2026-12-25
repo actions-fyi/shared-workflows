@@ -1,21 +1,17 @@
-name: Release TypeScript
+name: Release npm
 # A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
-# releases it under immutable tags, and drafts the release of a repository's npm package: the
-# caller is the org's workflow template typescript-release.yml, which runs it on the push of a v*
-# tag. It runs as part of the caller's run, in the released repository's context. The name says
-# TypeScript because that's what the org writes; a plain JavaScript package is released the same way.
+# releases it under immutable tags, and releases a repository's npm package once the release manager
+# published a release: the caller is the org's workflow template npm-release.yml, which runs it on
+# release: published. It runs as part of the caller's run, in the released repository's context.
+# _typescript.yml checks the same package on pull requests, its build script included, so a broken
+# build shows there, before a release is public.
 #
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #
-# Like _go-release.yml, it ends with a complete draft and publishes nothing. The release manager
-# pushes the tag, reviews the draft, and publishes it in GitHub's UI; publishing starts
-# _distribute.yml, whose npm job publishes the very tarball attached here to npm.
-#
 # The jobs:
-# - Tag checks the tag and the package, and finds or creates the draft (the draft action of this
-#   repository). It runs none of the repository's code:
-#   - The tag is vMAJOR.MINOR.PATCH, optionally with a -prerelease suffix, which makes the release
-#     a prerelease. Build metadata (+...) isn't allowed: npm drops it from the version.
+# - Check checks the tag and the package, and runs none of the repository's code:
+#   - The tag is vMAJOR.MINOR.PATCH, optionally with a -prerelease suffix. Build metadata (+...)
+#     isn't allowed: npm drops it from the version.
 #   - The tagged commit is reachable from the default branch, so a tag on a branch nobody reviewed
 #     releases nothing.
 #   - The repository is public. npm makes provenance only for public repositories, and a private
@@ -27,40 +23,49 @@ name: Release TypeScript
 # - Build installs the locked dependencies, sets the version of package.json to the tag's, so the
 #   version in the repository doesn't matter, runs the build script when there is one, and packs the
 #   package with its own package manager, so pnpm replaces workspace: and catalog: versions.
-# - Attach checks that the tarball holds the package and version of the tag, and attaches it with
-#   the attach action, which attests its provenance.
-# - Finish merges the notes of other drafts of the tag into the run's draft, and deletes them.
+# - Publish checks that the tarball holds the package and version of the tag, and publishes it to
+#   registry.npmjs.org, in the caller's release environment, so a person approves it first:
+#   - It authenticates with npm's trusted publishing: npm exchanges the job's OIDC token for a
+#     short-lived token of that one package, so no npm token is stored anywhere. npm also signs the
+#     version's provenance with it, which names this run, the tag and the commit.
+#   - The dist-tag follows the release: latest only when the release is the one GitHub marks as the
+#     repository's latest, next for a prerelease, and latest-<major> for a patch of an older line,
+#     so neither moves what npm install gets by default.
+#   - A version npm already holds with the same contents is skipped, so a re-run passes, and one
+#     that differs fails: npm never replaces a version.
 #
-# Build and Attach are two jobs, unlike the jobs of _go-release.yml, which attest what they build:
-# installing and building runs the code of every dependency, and a job that can request an OIDC
-# token could be made to exchange it for the token that writes the repository, or to sign
-# something else. So Build holds a read-only token and nothing more, and hands the tarball on as an
-# artifact of the run. The attestation still names this workflow, the tag and the commit.
+# Build and Publish are two jobs: installing and building runs the code of the dependencies, and a
+# job that can request an OIDC token could be made to publish something else with it. So Build holds
+# a read-only token and nothing more, and hands the tarball on as an artifact of the run; Publish
+# runs none of its code.
 #
 # The tests don't run again, and the registry signatures of the dependencies aren't verified again:
 # _typescript.yml did both for the same lockfile before the commit reached the default branch.
 # Nothing is cached: a cache another ref saved must not reach a release.
 #
 # Node.js is the version the package asks for, as in _typescript.yml: .nvmrc, then .node-version,
-# then engines.node or volta.node of package.json, and the current LTS when it names none.
+# then engines.node or volta.node of package.json, and the current LTS when it names none. Publish
+# uses the current LTS, whose npm supports trusted publishing.
 #
-# The tarball is attached under the name the package manager gives it, <scope>-<name>-<version>.tgz.
+# npm must know the publisher before the first release, which a maintainer of the package sets up
+# once per package:
+# - The package must exist. npm stage publish, run by a maintainer, creates a new one.
+# - Its trusted publisher is GitHub Actions, with the repository, the caller's workflow file, the
+#   environment release, and npm publish allowed. npm checks the caller's file, not this one, so the
+#   caller must keep its name:
+#     npm trust github <package> --repo <owner>/<repository> --file npm-release.yml --env release \
+#       --allow-publish
+#   npm drops a new configuration that publishes nothing within 2 days.
 #
-# Tokens:
-# - The draft is created and written with a token from Octo STS, identity typescript-release of the
-#   org's .github repository, never with GITHUB_TOKEN; see _go-release.yml. Its trust policy lets
-#   only this workflow, at a v* tag of this repository, run on a v* tag of the org's repositories,
-#   get a token that can write the repository's contents, releases included.
-# - The OIDC token exchanges for that token, and signs the attestation with Sigstore, keyless.
-# - No npm token exists: _distribute.yml publishes with npm's trusted publishing.
-# The jobs run the repository's code at the tag, which only release managers can push: a tag
-# ruleset on v* must restrict who creates them, and forbid updating and deleting them.
+# Publish's Check Environment stops unless the tag rule v* is the release environment's only
+# deployment rule and it has required reviewers. The jobs run the repository's code at the tag,
+# which only release managers can push: a tag ruleset on v* must restrict who creates them, and
+# forbid updating and deleting them.
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
-#   contents: read      # check the repository out, compare the tag with the default branch
-#   id-token: write     # exchange for the Octo STS token; sign the attestation
-#   attestations: write # store the attestation
+#   contents: read  # check the repository out, compare the tag with the default branch
+#   id-token: write # publish to npm, and sign the provenance
 on:
   workflow_call:
 
@@ -71,15 +76,14 @@ defaults:
     shell: bash
 
 jobs:
-  tag:
-    name: Tag
+  check:
+    name: Check
     # A private or internal repository runs this on BuildPulse's runner, which has no egress
     # firewall. The job then fails; the other jobs run in public repositories only.
     runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       contents: read # Check the repository out, and compare the tag with the default branch
-      id-token: write # Exchange for the Octo STS token that writes the draft
     outputs:
       version: ${{ steps.tag.outputs.version }}
       epoch: ${{ steps.tag.outputs.epoch }}
@@ -87,7 +91,6 @@ jobs:
       manager: ${{ steps.package.outputs.manager }}
       node-version: ${{ steps.package.outputs.node-version }}
       node-version-file: ${{ steps.package.outputs.node-version-file }}
-      release-id: ${{ steps.draft.outputs.release-id }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7.0.1
@@ -98,7 +101,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
+          EVENT: ${{ github.event_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PRIVATE: ${{ github.event.repository.private }}
           REPOSITORY: ${{ github.repository }}
@@ -107,14 +110,12 @@ jobs:
             echo "::error::$1"
             exit 1
           }
-          [[ "$REF_TYPE" == tag ]] || fail "This workflow releases tags; it ran on a $REF_TYPE."
+          [[ "$EVENT" == release ]] || fail "This workflow publishes published releases; it ran on $EVENT."
           [[ "$PRIVATE" == false ]] || fail "$REPOSITORY isn't public. Only public repositories release npm packages."
           number='(0|[1-9][0-9]*)'
           identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
           [[ "$TAG" =~ ^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$ ]] \
             || fail "The tag $TAG isn't vMAJOR.MINOR.PATCH with an optional -prerelease suffix."
-          prerelease=false
-          [[ "$TAG" == *-* ]] && prerelease=true
 
           commit="$(git rev-parse 'HEAD^{commit}')"
           status="$(gh api "repos/$REPOSITORY/compare/$DEFAULT_BRANCH...$commit" --jq .status)" \
@@ -123,7 +124,6 @@ jobs:
             || fail "$TAG points at $commit, which isn't on the default branch $DEFAULT_BRANCH."
           {
             echo "version=${TAG#v}"
-            echo "prerelease=$prerelease"
             echo "epoch=$(git log -1 --format=%ct HEAD)"
           } >> "$GITHUB_OUTPUT"
       # Only reads files. The outputs are fixed words and paths, and the package's name, which is
@@ -190,30 +190,17 @@ jobs:
             echo "node-version-file=$node_version_file"
           } >> "$GITHUB_OUTPUT"
           echo "::notice::Releasing $package ${TAG#v}, packed with $manager."
-      - name: Get Release Token
-        id: sts
-        uses: octo-sts/action@v1.1.1
-        with:
-          scope: ${{ github.repository_owner }}
-          identity: typescript-release
-      - name: Open Draft
-        id: draft
-        uses: $/.github/actions/draft
-        with:
-          mode: open
-          token: ${{ steps.sts.outputs.token }}
-          prerelease: ${{ steps.tag.outputs.prerelease }}
 
   # Runs the code of the package and of its dependencies, so it holds no OIDC token; see the top.
   build:
     name: Build
-    needs: tag
+    needs: check
     runs-on: ubuntu-24.04-firewall
     timeout-minutes: 30
     permissions:
       contents: read # Check the repository out
     env:
-      MANAGER: ${{ needs.tag.outputs.manager }}
+      MANAGER: ${{ needs.check.outputs.manager }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7.0.1
@@ -222,16 +209,16 @@ jobs:
       - name: Set Up Node.js
         uses: actions/setup-node@v7.2.0
         with:
-          node-version: ${{ needs.tag.outputs.node-version }}
-          node-version-file: ${{ needs.tag.outputs.node-version-file }}
+          node-version: ${{ needs.check.outputs.node-version }}
+          node-version-file: ${{ needs.check.outputs.node-version-file }}
           package-manager-cache: false
       # After Node.js, so pnpm 11 and earlier run on the package's Node.js. The version is the one
       # package.json pins.
       - name: Set Up pnpm
-        if: needs.tag.outputs.manager == 'pnpm'
+        if: needs.check.outputs.manager == 'pnpm'
         uses: pnpm/action-setup@v6.1.1
-      # The dependencies' install scripts don't run: with npm by the flag, with pnpm unless the package
-      # allows them, which is pnpm's default since version 10.
+      # The dependencies' install scripts don't run: with npm by the flag, with pnpm unless the
+      # package allows them, which is pnpm's default since version 10.
       - name: Install Dependencies
         run: |
           case "$MANAGER" in
@@ -241,13 +228,13 @@ jobs:
       # Before the build, so code that reads its version from package.json gets the release's.
       - name: Set Version
         env:
-          VERSION: ${{ needs.tag.outputs.version }}
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           jq --arg version "$VERSION" '.version = $version' package.json > "$RUNNER_TEMP/package.json"
           cp -- "$RUNNER_TEMP/package.json" package.json
       - name: Build Package
         env:
-          SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
+          SOURCE_DATE_EPOCH: ${{ needs.check.outputs.epoch }}
         run: |
           if jq -e '.scripts.build | type == "string"' package.json > /dev/null; then
             "$MANAGER" run build
@@ -257,7 +244,7 @@ jobs:
       # Both managers run the package's prepack and prepare scripts, and take --pack-destination.
       - name: Pack Package
         env:
-          SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
+          SOURCE_DATE_EPOCH: ${{ needs.check.outputs.epoch }}
           OUTPUT: ${{ runner.temp }}/package
         run: |
           mkdir -p "$OUTPUT"
@@ -266,34 +253,76 @@ jobs:
       - name: Upload Package
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: typescript-release-package
+          name: npm-release-package
           path: ${{ runner.temp }}/package/*.tgz
           if-no-files-found: error
           overwrite: true
 
-  # Reads the tarball; runs none of its code.
-  attach:
-    name: Attach
-    needs: [tag, build]
+  # Uploads the tarball; runs none of its code. Always GitHub's runner: npm's trusted publishing
+  # accepts no other, and Check lets only public repositories get here.
+  publish:
+    name: Publish
+    needs: [check, build]
     runs-on: ubuntu-24.04-firewall
-    timeout-minutes: 10
+    timeout-minutes: 15
+    # A re-run of the same release waits for an attempt still publishing, rather than cancel it.
+    concurrency:
+      group: npm-release-${{ github.ref }}
+      cancel-in-progress: false
+    # The caller's release environment, limited to v* tags, which the package's trusted publisher
+    # names. deployment: false uses it for its protection rules without recording a deployment.
+    environment:
+      name: release
+      deployment: false
     permissions:
-      contents: read # Let the egress firewall read the repository's policy
-      id-token: write # Sign the attestation, and exchange for the Octo STS token that uploads
-      attestations: write # Store the attestation
+      contents: read # Read the latest release, and let the egress firewall read its policy
+      id-token: write # Request the OIDC tokens that npm exchanges and signs the provenance with
     steps:
+      # npm trusts the release environment to hold the run back for a person and to admit only
+      # release tags, but the caller's admins set it up. Reads it through the API, and stops unless
+      # only the tag pattern v* may deploy to it and it has required reviewers.
+      - name: Check Environment
+        uses: actions/github-script@v9.0.0
+        env:
+          ENVIRONMENT: release
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const environment_name = process.env.ENVIRONMENT;
+            let environment;
+            try {
+              ({ data: environment } = await github.rest.repos.getEnvironment({ owner, repo, environment_name }));
+            } catch (error) {
+              core.setFailed(`Reading the environment ${environment_name} of ${owner}/${repo} failed: ${error.message}`);
+              return;
+            }
+            const problems = [];
+            if (environment.deployment_branch_policy?.custom_branch_policies !== true) {
+              problems.push('Deployment branches and tags must be "Selected branches and tags", with only the tag rule v*.');
+            } else {
+              const rules = (await github.paginate(github.rest.repos.listDeploymentBranchPolicies, { owner, repo, environment_name, per_page: 100 }))
+                .map((rule) => `${rule.type ?? 'branch'} ${rule.name}`);
+              if (rules.length !== 1 || rules[0] !== 'tag v*') {
+                problems.push(`Its deployment rules are "${rules.join('", "') || 'none'}"; the only rule must be the tag rule v*.`);
+              }
+            }
+            const reviewers = environment.protection_rules?.find((rule) => rule.type === 'required_reviewers')?.reviewers ?? [];
+            if (reviewers.length === 0) problems.push('It must have required reviewers.');
+            if (problems.length > 0) {
+              core.setFailed(`The environment ${environment_name} of ${owner}/${repo} isn't set up for releases. ${problems.join(' ')}`);
+            }
       # From this run, with the runtime token: no permission is needed.
       - name: Download Package
         uses: actions/download-artifact@v8.0.2
         with:
-          name: typescript-release-package
+          name: npm-release-package
           path: ${{ runner.temp }}/package
       - name: Check Package
         id: package
         env:
           DIRECTORY: ${{ runner.temp }}/package
-          PACKAGE: ${{ needs.tag.outputs.package }}
-          VERSION: ${{ needs.tag.outputs.version }}
+          PACKAGE: ${{ needs.check.outputs.package }}
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
           fail() {
             echo "::error::$1"
@@ -309,6 +338,9 @@ jobs:
             'length == 1 and .[0].name == $name and .[0].version == $version and .[0].private != true' \
             <<< "$manifest" > /dev/null \
             || fail "The tarball doesn't hold $PACKAGE $VERSION."
+          # A registry for its scope would win over the one Publish Package names.
+          jq -e '(.publishConfig // {}) | keys | all(endswith(":registry") | not)' <<< "$manifest" > /dev/null \
+            || fail "The publishConfig of $PACKAGE sets a registry for a scope. It's published to registry.npmjs.org only."
           echo "file=$file" >> "$GITHUB_OUTPUT"
           {
             echo "### $PACKAGE $VERSION"
@@ -317,39 +349,57 @@ jobs:
             tar -tzf "$file" | sort
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Get Release Token
-        id: sts
-        uses: octo-sts/action@v1.1.1
+      # The current LTS, whose npm supports trusted publishing, from 11.5.1 on. Without
+      # registry-url, setup-node writes no .npmrc that expects a token.
+      - name: Set Up Node.js
+        uses: actions/setup-node@v7.2.0
         with:
-          scope: ${{ github.repository_owner }}
-          identity: typescript-release
-      - name: Attach Package
-        uses: $/.github/actions/attach
-        with:
-          path: ${{ steps.package.outputs.file }}
-          release-id: ${{ needs.tag.outputs.release-id }}
-          token: ${{ steps.sts.outputs.token }}
+          node-version: lts/*
+          package-manager-cache: false
+      # The flags are given on the command line, where they win over the package's publishConfig.
+      - name: Publish Package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          FILE: ${{ steps.package.outputs.file }}
+          PACKAGE: ${{ needs.check.outputs.package }}
+          VERSION: ${{ needs.check.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+          REGISTRY: https://registry.npmjs.org
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # The registry's answer for a path below the package, into the file $response.
+          response="$RUNNER_TEMP/npm-response.json"
+          status() {
+            curl -sS --retry 5 --retry-delay 5 -o "$response" -w '%{http_code}' "$REGISTRY/${PACKAGE/\//%2f}$1"
+          }
+          code="$(status "/$VERSION")" || fail "Couldn't reach $REGISTRY."
+          if [[ "$code" == 200 ]]; then
+            integrity="sha512-$(openssl dgst -sha512 -binary "$FILE" | base64 -w0)"
+            [[ "$(jq -r '.dist.integrity // ""' "$response")" == "$integrity" ]] \
+              || fail "npm already holds $PACKAGE $VERSION with other contents than this build. A version is never replaced; release a new one."
+            echo "::notice::npm already holds $PACKAGE $VERSION with the same contents, so there's nothing to publish."
+            exit 0
+          fi
+          [[ "$code" == 404 ]] || fail "$REGISTRY answered HTTP $code for $PACKAGE $VERSION."
+          code="$(status "")" || fail "Couldn't reach $REGISTRY."
+          [[ "$code" == 200 ]] \
+            || fail "npm has no public package $PACKAGE (HTTP $code). A maintainer must create it and set up its trusted publisher first; see the top of _npm-release.yml."
 
-  finish:
-    name: Finish
-    needs: [tag, build, attach]
-    # After the attaching job, whether it passed, failed or was skipped: merging moves only text.
-    if: always() && needs.tag.result == 'success'
-    runs-on: ubuntu-24.04-firewall
-    timeout-minutes: 5
-    permissions:
-      contents: read # Let the egress firewall read the repository's policy
-      id-token: write # Exchange for the Octo STS token that writes the draft
-    steps:
-      - name: Get Release Token
-        id: sts
-        uses: octo-sts/action@v1.1.1
-        with:
-          scope: ${{ github.repository_owner }}
-          identity: typescript-release
-      - name: Finish Draft
-        uses: $/.github/actions/draft
-        with:
-          mode: finish
-          token: ${{ steps.sts.outputs.token }}
-          release-id: ${{ needs.tag.outputs.release-id }}
+          # npm refuses a dist-tag that reads as a version range, such as v1 or 1.x.
+          latest="$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name 2> /dev/null || true)"
+          if [[ "$PRERELEASE" == true || "$VERSION" == *-* ]]; then
+            dist_tag=next
+          elif [[ "$latest" == "$TAG" ]]; then
+            dist_tag=latest
+          else
+            dist_tag="latest-${VERSION%%.*}"
+          fi
+          npm publish "$FILE" --registry "$REGISTRY/" --tag "$dist_tag" --access public \
+            --provenance --ignore-scripts \
+            || fail "npm didn't publish $PACKAGE $VERSION. If it asked to log in, the package's trusted publisher doesn't match: it must name $REPOSITORY, the caller's workflow file and the environment release, and allow npm publish."
+          echo "::notice::Published $PACKAGE $VERSION to npm with the dist-tag $dist_tag."

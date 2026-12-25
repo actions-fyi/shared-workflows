@@ -14,11 +14,6 @@ interface:
       required: false
       default: actions-fyi/shared-workflows/.github/workflows/_deb.yml
       description: 'The workflow that must have signed the provenance of the .deb assets: the packaging workflow the release workflow calls, as owner/repository/path.'
-    npm-workflow:
-      type: string
-      required: false
-      default: actions-fyi/shared-workflows/.github/workflows/_typescript-release.yml
-      description: 'The workflow that must have signed the provenance of the .tgz asset: the release workflow that packs the npm package, as owner/repository/path.'
     release-workflow:
       type: string
       required: false
