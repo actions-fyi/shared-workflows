@@ -230,10 +230,12 @@ jobs:
       - name: Set Up pnpm
         if: needs.tag.outputs.manager == 'pnpm'
         uses: pnpm/action-setup@v6.1.1
+      # The dependencies' install scripts don't run: with npm by the flag, with pnpm unless the package
+      # allows them, which is pnpm's default since version 10.
       - name: Install Dependencies
         run: |
           case "$MANAGER" in
-            npm) npm ci ;;
+            npm) npm ci --ignore-scripts ;;
             pnpm) pnpm install --frozen-lockfile ;;
           esac
       # Before the build, so code that reads its version from package.json gets the release's.
