@@ -437,8 +437,8 @@ remotes:
         default: 'true'
     outputs:
       - helm-path
-  ciatlas/flowpact@v0.29.3:
-    sha: 3d64145b1cfcca99c153ab148b0fc50467cd46df
+  ciatlas/flowpact@v0.29.4:
+    sha: 2215375eb71b36a8488f7ee116a04db2dacb5811
     kind: action
     using: node24
     inputs:
