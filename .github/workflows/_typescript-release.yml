@@ -1,0 +1,353 @@
+name: Release TypeScript
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and drafts the release of a repository's npm package: the
+# caller is the org's workflow template typescript-release.yml, which runs it on the push of a v*
+# tag. It runs as part of the caller's run, in the released repository's context. The name says
+# TypeScript because that's what the org writes; a plain JavaScript package is released the same way.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# Like _go-release.yml, it ends with a complete draft and publishes nothing. The release manager
+# pushes the tag, reviews the draft, and publishes it in GitHub's UI; publishing starts
+# _distribute.yml, whose npm job publishes the very tarball attached here to npm.
+#
+# The jobs:
+# - Tag checks the tag and the package, and finds or creates the draft (the draft action of this
+#   repository). It runs none of the repository's code:
+#   - The tag is vMAJOR.MINOR.PATCH, optionally with a -prerelease suffix, which makes the release
+#     a prerelease. Build metadata (+...) isn't allowed: npm drops it from the version.
+#   - The tagged commit is reachable from the default branch, so a tag on a branch nobody reviewed
+#     releases nothing.
+#   - The repository is public. npm makes provenance only for public repositories, and a private
+#     repository's code must not reach the public registry by accident.
+#   - The root holds the package.json of a package that isn't private, whose repository field names
+#     this repository, which npm requires for provenance. Only the root package is released.
+#   - The package manager is npm or pnpm, with its lockfile committed, and pnpm's version pinned in
+#     package.json.
+# - Build installs the locked dependencies, sets the version of package.json to the tag's, so the
+#   version in the repository doesn't matter, runs the build script when there is one, and packs the
+#   package with its own package manager, so pnpm replaces workspace: and catalog: versions.
+# - Attach checks that the tarball holds the package and version of the tag, and attaches it with
+#   the attach action, which attests its provenance.
+# - Finish merges the notes of other drafts of the tag into the run's draft, and deletes them.
+#
+# Build and Attach are two jobs, unlike the jobs of _go-release.yml, which attest what they build:
+# installing and building runs the code of every dependency, and a job that can request an OIDC
+# token could be made to exchange it for the token that writes the repository, or to sign
+# something else. So Build holds a read-only token and nothing more, and hands the tarball on as an
+# artifact of the run. The attestation still names this workflow, the tag and the commit.
+#
+# The tests don't run again, and the registry signatures of the dependencies aren't verified again:
+# _typescript.yml did both for the same lockfile before the commit reached the default branch.
+# Nothing is cached: a cache another ref saved must not reach a release.
+#
+# Node.js is the version the package asks for, as in _typescript.yml: .nvmrc, then .node-version,
+# then engines.node or volta.node of package.json, and the current LTS when it names none.
+#
+# The tarball is attached under the name the package manager gives it, <scope>-<name>-<version>.tgz.
+#
+# Tokens:
+# - The draft is created and written with a token from Octo STS, identity typescript-release of the
+#   org's .github repository, never with GITHUB_TOKEN; see _go-release.yml. Its trust policy lets
+#   only this workflow, at a v* tag of this repository, run on a v* tag of the org's repositories,
+#   get a token that can write the repository's contents, releases included.
+# - The OIDC token exchanges for that token, and signs the attestation with Sigstore, keyless.
+# - No npm token exists: _distribute.yml publishes with npm's trusted publishing.
+# The jobs run the repository's code at the tag, which only release managers can push: a tag
+# ruleset on v* must restrict who creates them, and forbid updating and deleting them.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   contents: read      # check the repository out, compare the tag with the default branch
+#   id-token: write     # exchange for the Octo STS token; sign the attestation
+#   attestations: write # store the attestation
+on:
+  workflow_call:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tag:
+    name: Tag
+    # A private or internal repository runs this on BuildPulse's runner, which has no egress
+    # firewall. The job then fails; the other jobs run in public repositories only.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read # Check the repository out, and compare the tag with the default branch
+      id-token: write # Exchange for the Octo STS token that writes the draft
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      epoch: ${{ steps.tag.outputs.epoch }}
+      package: ${{ steps.package.outputs.package }}
+      manager: ${{ steps.package.outputs.manager }}
+      node-version: ${{ steps.package.outputs.node-version }}
+      node-version-file: ${{ steps.package.outputs.node-version-file }}
+      release-id: ${{ steps.draft.outputs.release-id }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PRIVATE: ${{ github.event.repository.private }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [[ "$REF_TYPE" == tag ]] || fail "This workflow releases tags; it ran on a $REF_TYPE."
+          [[ "$PRIVATE" == false ]] || fail "$REPOSITORY isn't public. Only public repositories release npm packages."
+          number='(0|[1-9][0-9]*)'
+          identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          [[ "$TAG" =~ ^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$ ]] \
+            || fail "The tag $TAG isn't vMAJOR.MINOR.PATCH with an optional -prerelease suffix."
+          prerelease=false
+          [[ "$TAG" == *-* ]] && prerelease=true
+
+          commit="$(git rev-parse 'HEAD^{commit}')"
+          status="$(gh api "repos/$REPOSITORY/compare/$DEFAULT_BRANCH...$commit" --jq .status)" \
+            || fail "Couldn't compare $TAG with the default branch $DEFAULT_BRANCH."
+          [[ "$status" == identical || "$status" == behind ]] \
+            || fail "$TAG points at $commit, which isn't on the default branch $DEFAULT_BRANCH."
+          {
+            echo "version=${TAG#v}"
+            echo "prerelease=$prerelease"
+            echo "epoch=$(git log -1 --format=%ct HEAD)"
+          } >> "$GITHUB_OUTPUT"
+      # Only reads files. The outputs are fixed words and paths, and the package's name, which is
+      # checked against a strict pattern.
+      - name: Check Package
+        id: package
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [[ -f package.json ]] || fail "The repository's root holds no package.json; only the root package is released."
+          jq -e 'type == "object"' package.json > /dev/null || fail "package.json isn't a JSON object."
+          jq -e '.private != true' package.json > /dev/null \
+            || fail "package.json is marked private, so npm refuses the package. Remove the private field to release it."
+          package="$(jq -r '.name // ""' package.json)"
+          [[ "$package" =~ ^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$ ]] \
+            || fail "package.json has no valid npm package name."
+          # The forms npm normalizes to the same address: a URL, github:owner/name and owner/name.
+          source="$(jq -r '.repository // "" | if type == "object" then .url // "" else . end' package.json)"
+          source="$(sed -E 's#^(git\+)?(https?|git|ssh)://(git@)?github\.com/##; s#^github:##; s#\.git$##' <<< "$source")"
+          [[ "$source" == "$REPOSITORY" ]] \
+            || fail "The repository field of package.json doesn't name $REPOSITORY, which npm requires for provenance. Set its url to git+https://github.com/$REPOSITORY.git."
+
+          manager="$(jq -r '(.packageManager // "") | tostring | split("@")[0] // ""' package.json)"
+          if [[ -z "$manager" ]]; then
+            manager=npm
+            [[ -f pnpm-lock.yaml && ! -f package-lock.json ]] && manager=pnpm
+          fi
+          case "$manager" in
+            npm)
+              [[ -f package-lock.json || -f npm-shrinkwrap.json ]] \
+                || fail "There's no package-lock.json next to package.json. Commit it, so the release builds with the versions the checks ran with."
+              ;;
+            pnpm)
+              [[ -f pnpm-lock.yaml ]] \
+                || fail "There's no pnpm-lock.yaml next to package.json. Commit it, so the release builds with the versions the checks ran with."
+              jq -e '((.packageManager // "") | tostring | startswith("pnpm@"))
+                or ((.devEngines.packageManager // null) | objects
+                  | .name == "pnpm" and ((.version // "") | tostring | length > 0))' package.json > /dev/null \
+                || fail "package.json doesn't pin a pnpm version. Pin it in the packageManager field, so the release packs with the pnpm you develop with."
+              ;;
+            *) fail "package.json names the package manager $manager. A release supports npm and pnpm." ;;
+          esac
+
+          node_version=""
+          node_version_file=""
+          if [[ -f .nvmrc ]]; then
+            node_version_file=.nvmrc
+          elif [[ -f .node-version ]]; then
+            node_version_file=.node-version
+          elif jq -e '(.engines.node // .volta.node // "") | tostring | length > 0' package.json > /dev/null; then
+            node_version_file=package.json
+          else
+            node_version="lts/*"
+          fi
+          {
+            echo "package=$package"
+            echo "manager=$manager"
+            echo "node-version=$node_version"
+            echo "node-version-file=$node_version_file"
+          } >> "$GITHUB_OUTPUT"
+          echo "::notice::Releasing $package ${TAG#v}, packed with $manager."
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: typescript-release
+      - name: Open Draft
+        id: draft
+        uses: $/.github/actions/draft
+        with:
+          mode: open
+          token: ${{ steps.sts.outputs.token }}
+          prerelease: ${{ steps.tag.outputs.prerelease }}
+
+  # Runs the code of the package and of its dependencies, so it holds no OIDC token; see the top.
+  build:
+    name: Build
+    needs: tag
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 30
+    permissions:
+      contents: read # Check the repository out
+    env:
+      MANAGER: ${{ needs.tag.outputs.manager }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set Up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ needs.tag.outputs.node-version }}
+          node-version-file: ${{ needs.tag.outputs.node-version-file }}
+          package-manager-cache: false
+      # After Node.js, so pnpm 11 and earlier run on the package's Node.js. The version is the one
+      # package.json pins.
+      - name: Set Up pnpm
+        if: needs.tag.outputs.manager == 'pnpm'
+        uses: pnpm/action-setup@v6.1.1
+      - name: Install Dependencies
+        run: |
+          case "$MANAGER" in
+            npm) npm ci ;;
+            pnpm) pnpm install --frozen-lockfile ;;
+          esac
+      # Before the build, so code that reads its version from package.json gets the release's.
+      - name: Set Version
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          jq --arg version "$VERSION" '.version = $version' package.json > "$RUNNER_TEMP/package.json"
+          cp -- "$RUNNER_TEMP/package.json" package.json
+      - name: Build Package
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
+        run: |
+          if jq -e '.scripts.build | type == "string"' package.json > /dev/null; then
+            "$MANAGER" run build
+          else
+            echo "::notice::package.json defines no build script, so the package is packed as it is."
+          fi
+      # Both managers run the package's prepack and prepare scripts, and take --pack-destination.
+      - name: Pack Package
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.tag.outputs.epoch }}
+          OUTPUT: ${{ runner.temp }}/package
+        run: |
+          mkdir -p "$OUTPUT"
+          "$MANAGER" pack --pack-destination "$OUTPUT"
+      # overwrite: a re-run of a failed attempt uploads under the same name.
+      - name: Upload Package
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: typescript-release-package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+          overwrite: true
+
+  # Reads the tarball; runs none of its code.
+  attach:
+    name: Attach
+    needs: [tag, build]
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Sign the attestation, and exchange for the Octo STS token that uploads
+      attestations: write # Store the attestation
+    steps:
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Package
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: typescript-release-package
+          path: ${{ runner.temp }}/package
+      - name: Check Package
+        id: package
+        env:
+          DIRECTORY: ${{ runner.temp }}/package
+          PACKAGE: ${{ needs.tag.outputs.package }}
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          shopt -s nullglob
+          files=("$DIRECTORY"/*)
+          (( ${#files[@]} == 1 )) && [[ "${files[0]}" == *.tgz && -f "${files[0]}" && ! -L "${files[0]}" ]] \
+            || fail "The build didn't pack exactly one tarball."
+          file="${files[0]}"
+          manifest="$(tar -xzOf "$file" package/package.json)" || fail "The tarball holds no package/package.json."
+          jq -es --arg name "$PACKAGE" --arg version "$VERSION" \
+            'length == 1 and .[0].name == $name and .[0].version == $version and .[0].private != true' \
+            <<< "$manifest" > /dev/null \
+            || fail "The tarball doesn't hold $PACKAGE $VERSION."
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $PACKAGE $VERSION"
+            echo
+            echo '```'
+            tar -tzf "$file" | sort
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: typescript-release
+      - name: Attach Package
+        uses: $/.github/actions/attach
+        with:
+          path: ${{ steps.package.outputs.file }}
+          release-id: ${{ needs.tag.outputs.release-id }}
+          token: ${{ steps.sts.outputs.token }}
+
+  finish:
+    name: Finish
+    needs: [tag, build, attach]
+    # After the attaching job, whether it passed, failed or was skipped: merging moves only text.
+    if: always() && needs.tag.result == 'success'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    permissions:
+      contents: read # Let the egress firewall read the repository's policy
+      id-token: write # Exchange for the Octo STS token that writes the draft
+    steps:
+      - name: Get Release Token
+        id: sts
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: typescript-release
+      - name: Finish Draft
+        uses: $/.github/actions/draft
+        with:
+          mode: finish
+          token: ${{ steps.sts.outputs.token }}
+          release-id: ${{ needs.tag.outputs.release-id }}

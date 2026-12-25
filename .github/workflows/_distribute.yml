@@ -6,22 +6,33 @@ name: Distribute
 #
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #
-# The release workflow of the repository's language, _go-release.yml for Go, drafted the release
-# from a tag push: it built, attested and attached the assets, and pushed images by digest only.
+# The release workflow of the repository's language, _go-release.yml for Go and
+# _typescript-release.yml for an npm package, drafted the release from a tag push: it built,
+# attested and attached the assets, and pushed images by digest only.
 # Publishing makes the release and its assets immutable; this workflow moves the channels that stay
 # mutable, and only for a release it can verify:
 # - Verify checks that the tag is a vMAJOR.MINOR.PATCH version, verifies GitHub's release
 #   attestation of the release, and verifies every asset twice: that the release attestation lists
 #   it, and that the release workflow input signed its provenance at this tag and for the commit
 #   the tag points at; a .deb, the deb-workflow input, which builds and attests the packages the
-#   release workflow calls it for. An asset anyone attached by hand, or a draft another workflow
-#   wrote, fails.
+#   release workflow calls it for; a .tgz, the npm-workflow input, which packs npm packages. An
+#   asset anyone attached by hand, or a draft another workflow wrote, fails.
 # - Image tags each image whose reference the release workflow attached, as
 #   <binary>_<version>_image.txt, with the tag, after verifying the image's attestation in the
 #   registry. It moves latest only when the release is the one GitHub marks as the repository's
 #   latest, so a prerelease, or a patch of an older line, never moves it.
 # - Go Proxy asks proxy.golang.org for the module's new version, so pkg.go.dev lists it without
 #   waiting for someone to fetch it. Library modules, which have no assets, get only this.
+# - npm publishes the release's .tgz asset, the tarball _typescript-release.yml packed, to
+#   registry.npmjs.org as it is, when the release has one:
+#   - It authenticates with npm's trusted publishing: npm exchanges the job's OIDC token for a
+#     short-lived token of that one package, so no npm token is stored anywhere. npm also signs the
+#     version's provenance with it, which names this run, the tag and the commit.
+#   - The dist-tag follows the release: latest only when the release is the one GitHub marks as the
+#     repository's latest, next for a prerelease, and latest-<major> for a patch of an older line,
+#     so neither moves what npm install gets by default.
+#   - A version npm already holds with the same contents is skipped, so a re-run passes, and one
+#     that differs fails: npm never replaces a version.
 # - Apt Index, Sign InRelease, Sign Release and Apt Publish add the release's .deb assets to the
 #   org's apt repository, when the custom property go-release-features holds apt:
 #   - Apt Index downloads the .deb assets, reads the suite's current Release and Packages files
@@ -47,7 +58,20 @@ name: Distribute
 # No job checks out or runs the repository's code. Verify, Image and Go Proxy only read the release
 # and talk to GitHub's API, the registry and the module proxy, and hold no OIDC token. The apt jobs
 # read the release's .deb assets, which Verify verified, and the signing and publishing ones hold an
-# OIDC token for OpenBao, in the caller's release environment.
+# OIDC token for OpenBao, in the caller's release environment. The npm job reads the .tgz asset, runs
+# none of its scripts, and holds an OIDC token for npm, in the same environment.
+#
+# npm must know the publisher before the first release, which a maintainer of the package sets up
+# once per package. npm checks the caller's workflow file, not this one, so the caller must keep its
+# name:
+# - The package must exist. npm stage publish, run by a maintainer, creates a new one.
+# - Its trusted publisher is GitHub Actions, with the repository, the workflow distribute.yml, the
+#   environment release, and npm publish allowed:
+#     npm trust github <package> --repo <owner>/<repository> --file distribute.yml --env release \
+#       --allow-publish
+#   npm drops a new configuration that publishes nothing within 2 days.
+# npm's trusted publishing works on GitHub's own runners only, and _typescript-release.yml releases
+# public repositories only, so the npm job has no BuildPulse runner.
 #
 # The apt repository is the bucket actions-fyi-apt, served at https://apt.actions.fyi:
 #   pool/main/<first letter>/<package>/<asset>.deb
@@ -70,16 +94,17 @@ name: Distribute
 # URL are constants in the jobs' env, not inputs: a caller that could set the address and the
 # audience would receive an OIDC token the real role accepts. OpenBao's apt-repo role accepts only
 # this file at a v* tag of this repository, in the caller's release environment, on a v* tag, and
-# its policy reads only the credentials of that bucket. Apt Publish's Check Environment, and the
-# signing jobs' in _gpg-sign.yml, stop unless the tag rule v* is that environment's only deployment
-# rule and it has required reviewers, which exist on public repositories only on the org's plan.
+# its policy reads only the credentials of that bucket. The Check Environment of Apt Publish and of
+# npm, and the signing jobs' in _gpg-sign.yml, stop unless the tag rule v* is that environment's
+# only deployment rule and it has required reviewers, which exist on public repositories only on the
+# org's plan.
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
-#   contents: read      # verify: download the release's assets; go-proxy: read go.mod
+#   contents: read      # verify, npm: download the release's assets; go-proxy: read go.mod
 #   attestations: read  # verify, image: read the attestations
 #   packages: write     # image: tag the image
-#   id-token: write     # the apt jobs: log in to OpenBao
+#   id-token: write     # the apt jobs: log in to OpenBao; npm: publish the package
 on:
   workflow_call:
     inputs:
@@ -97,6 +122,13 @@ on:
         type: string
         required: false
         default: actions-fyi/shared-workflows/.github/workflows/_deb.yml
+      npm-workflow:
+        description: >-
+          The workflow that must have signed the provenance of the .tgz asset: the release workflow
+          that packs the npm package, as owner/repository/path.
+        type: string
+        required: false
+        default: actions-fyi/shared-workflows/.github/workflows/_typescript-release.yml
     secrets:
       CF_ACCESS_CLIENT_ID:
         description: >-
@@ -134,6 +166,7 @@ jobs:
       commit: ${{ steps.release.outputs.commit }}
       images: ${{ steps.assets.outputs.images }}
       apt: ${{ steps.assets.outputs.apt }}
+      npm: ${{ steps.assets.outputs.npm }}
     steps:
       - name: Check Release
         id: release
@@ -165,6 +198,7 @@ jobs:
           COMMIT: ${{ steps.release.outputs.commit }}
           SIGNER: ${{ inputs.release-workflow }}
           DEB_SIGNER: ${{ inputs.deb-workflow }}
+          NPM_SIGNER: ${{ inputs.npm-workflow }}
           REPOSITORY: ${{ github.repository }}
           ASSETS: ${{ runner.temp }}/assets
           # A value of the event, read with jq, never run.
@@ -179,12 +213,17 @@ jobs:
             || fail "The release-workflow input $SIGNER isn't owner/repository/.github/workflows/file."
           [[ "$DEB_SIGNER" =~ $workflow ]] \
             || fail "The deb-workflow input $DEB_SIGNER isn't owner/repository/.github/workflows/file."
+          [[ "$NPM_SIGNER" =~ $workflow ]] \
+            || fail "The npm-workflow input $NPM_SIGNER isn't owner/repository/.github/workflows/file."
           mkdir -p "$ASSETS"
           total="$(gh release view "$TAG" --repo "$REPOSITORY" --json assets --jq '.assets | length')" \
             || fail "Couldn't read the release $TAG."
           if (( total == 0 )); then
-            echo "images=[]" >> "$GITHUB_OUTPUT"
-            echo "apt=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "images=[]"
+              echo "apt=false"
+              echo "npm="
+            } >> "$GITHUB_OUTPUT"
             echo "::notice::$TAG has no assets to verify, as a library module's release doesn't."
             exit 0
           fi
@@ -193,6 +232,7 @@ jobs:
           images='[]'
           count=0
           debs=0
+          npm=""
           shopt -s nullglob
           for file in "$ASSETS"/*; do
             name="${file##*/}"
@@ -200,12 +240,17 @@ jobs:
               || fail "$name isn't in the release attestation of $TAG."
             signer="$SIGNER"
             [[ "$name" == *.deb ]] && signer="$DEB_SIGNER"
+            [[ "$name" == *.tgz ]] && signer="$NPM_SIGNER"
             gh attestation verify "$file" --repo "$REPOSITORY" --signer-workflow "$signer" \
               --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners \
               > /dev/null \
               || fail "$name has no provenance that $signer signed for $TAG at $COMMIT."
             count=$((count + 1))
             [[ "$name" == *.deb ]] && debs=$((debs + 1))
+            if [[ "$name" == *.tgz ]]; then
+              [[ -z "$npm" ]] || fail "$TAG has the npm packages $npm and $name. A release holds one."
+              npm="$name"
+            fi
             if [[ "$name" == *_image.txt ]]; then
               ref="$(head -n 1 "$file")"
               [[ "$ref" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] \
@@ -223,7 +268,8 @@ jobs:
             fi
           fi
           echo "apt=$apt" >> "$GITHUB_OUTPUT"
-          echo "::notice::Verified $count asset(s) of $TAG, signed by $SIGNER, or $DEB_SIGNER for a .deb, at $COMMIT."
+          echo "npm=$npm" >> "$GITHUB_OUTPUT"
+          echo "::notice::Verified $count asset(s) of $TAG, signed by $SIGNER, or $DEB_SIGNER for a .deb and $NPM_SIGNER for a .tgz, at $COMMIT."
 
   image:
     name: Image
@@ -326,6 +372,125 @@ jobs:
           info="$(curl -fsS --retry 5 --retry-all-errors --retry-delay 15 "$url")" \
             || fail "proxy.golang.org didn't serve $module@$TAG."
           echo "::notice::proxy.golang.org serves $module@$TAG: $info"
+
+  npm:
+    name: npm
+    needs: verify
+    if: needs.verify.outputs.npm != ''
+    # Uploads one tarball; runs none of its code. Always GitHub's runner: npm's trusted publishing
+    # accepts no other, and only public repositories release npm packages.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    # The caller's release environment, limited to v* tags, which the package's trusted publisher
+    # names. deployment: false uses it for its protection rules without recording a deployment.
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read # Download the release's .tgz asset, and read the latest release
+      id-token: write # Request the OIDC tokens that npm exchanges and signs the provenance with
+    steps:
+      # The trusted publisher relies on the release environment to hold the run back for a person
+      # and to admit only release tags, as Apt Publish does; see there.
+      - name: Check Environment
+        uses: actions/github-script@v9.0.0
+        env:
+          ENVIRONMENT: release
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const environment_name = process.env.ENVIRONMENT;
+            let environment;
+            try {
+              ({ data: environment } = await github.rest.repos.getEnvironment({ owner, repo, environment_name }));
+            } catch (error) {
+              core.setFailed(`Reading the environment ${environment_name} of ${owner}/${repo} failed: ${error.message}`);
+              return;
+            }
+            const problems = [];
+            if (environment.deployment_branch_policy?.custom_branch_policies !== true) {
+              problems.push('Deployment branches and tags must be "Selected branches and tags", with only the tag rule v*.');
+            } else {
+              const rules = (await github.paginate(github.rest.repos.listDeploymentBranchPolicies, { owner, repo, environment_name, per_page: 100 }))
+                .map((rule) => `${rule.type ?? 'branch'} ${rule.name}`);
+              if (rules.length !== 1 || rules[0] !== 'tag v*') {
+                problems.push(`Its deployment rules are "${rules.join('", "') || 'none'}"; the only rule must be the tag rule v*.`);
+              }
+            }
+            const reviewers = environment.protection_rules?.find((rule) => rule.type === 'required_reviewers')?.reviewers ?? [];
+            if (reviewers.length === 0) problems.push('It must have required reviewers.');
+            if (problems.length > 0) {
+              core.setFailed(`The environment ${environment_name} of ${owner}/${repo} isn't set up for releases. ${problems.join(' ')}`);
+            }
+      # The current LTS, whose npm supports trusted publishing, from 11.5.1 on. Without
+      # registry-url, setup-node writes no .npmrc that expects a token.
+      - name: Set Up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      # The release is immutable, and Verify verified every asset of it, so this is the file it
+      # verified. The flags are given on the command line, where they win over the package's
+      # publishConfig; a registry for its scope there would still win, so that is refused.
+      - name: Publish Package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          ASSET: ${{ needs.verify.outputs.npm }}
+          REPOSITORY: ${{ github.repository }}
+          DIRECTORY: ${{ runner.temp }}/npm
+          REGISTRY: https://registry.npmjs.org
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          mkdir -p "$DIRECTORY"
+          cd "$DIRECTORY"
+          gh release download "$TAG" --repo "$REPOSITORY" --pattern "$ASSET" --dir "$DIRECTORY" \
+            || fail "Couldn't download $ASSET of $TAG."
+          file="$DIRECTORY/$ASSET"
+          manifest="$(tar -xzOf "$file" package/package.json)" || fail "$ASSET holds no package/package.json."
+          package="$(jq -r '.name // ""' <<< "$manifest")"
+          version="$(jq -r '.version // ""' <<< "$manifest")"
+          [[ "$package" =~ ^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$ ]] \
+            || fail "$ASSET has no valid npm package name."
+          [[ "$version" == "${TAG#v}" ]] || fail "$ASSET holds version $version, not ${TAG#v}."
+          jq -e '(.publishConfig // {}) | keys | all(endswith(":registry") | not)' <<< "$manifest" > /dev/null \
+            || fail "The publishConfig of $package sets a registry for a scope. It's published to $REGISTRY only."
+
+          # The registry's answer for a path below the package, into the file $response.
+          response="$RUNNER_TEMP/npm-response.json"
+          status() {
+            curl -sS --retry 5 --retry-delay 5 -o "$response" -w '%{http_code}' "$REGISTRY/${package/\//%2f}$1"
+          }
+          code="$(status "/$version")" || fail "Couldn't reach $REGISTRY."
+          if [[ "$code" == 200 ]]; then
+            integrity="sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+            [[ "$(jq -r '.dist.integrity // ""' "$response")" == "$integrity" ]] \
+              || fail "npm already holds $package $version with other contents than $ASSET. A version is never replaced; release a new one."
+            echo "::notice::npm already holds $package $version with the same contents, so there's nothing to publish."
+            exit 0
+          fi
+          [[ "$code" == 404 ]] || fail "$REGISTRY answered HTTP $code for $package $version."
+          code="$(status "")" || fail "Couldn't reach $REGISTRY."
+          [[ "$code" == 200 ]] \
+            || fail "npm has no public package $package (HTTP $code). A maintainer must create it and set up its trusted publisher first; see the top of _distribute.yml."
+
+          # npm refuses a dist-tag that reads as a version range, such as v1 or 1.x.
+          latest="$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name 2> /dev/null || true)"
+          if [[ "$PRERELEASE" == true || "$version" == *-* ]]; then
+            dist_tag=next
+          elif [[ "$latest" == "$TAG" ]]; then
+            dist_tag=latest
+          else
+            dist_tag="latest-${version%%.*}"
+          fi
+          npm publish "$file" --registry "$REGISTRY/" --tag "$dist_tag" --access public \
+            --provenance --ignore-scripts \
+            || fail "npm didn't publish $package $version. If it asked to log in, the package's trusted publisher doesn't match: it must name $REPOSITORY, the caller's workflow file and the environment release, and allow npm publish."
+          echo "::notice::Published $package $version to npm with the dist-tag $dist_tag."
 
   apt-index:
     name: Apt Index
