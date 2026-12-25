@@ -10,9 +10,11 @@ permissions: {}
 
 # A newer push to a pull request cancels the whole run of the previous one when it starts, before
 # that run's later jobs could start; the jobs of _claude-review.yml cancel only jobs of their own
-# commit. Every other run gets a group of its own, so a merge group's run is never cancelled.
+# run. Every other run gets a group of its own, so a merge group's run is never cancelled, and
+# neither is a re-run: a re-run of an older run would cancel the newest one, whose cancelled result
+# the required check then shows.
 concurrency:
-  group: claude-review-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: claude-review-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
