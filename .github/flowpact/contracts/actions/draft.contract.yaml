@@ -47,3 +47,20 @@ consumers:
       - token
     reads:
       - release-id
+  - from: .github/workflows/_typescript-release.yml
+    job: finish
+    step: '#2'
+    passes:
+      - mode
+      - release-id
+      - token
+    reads: []
+  - from: .github/workflows/_typescript-release.yml
+    job: tag
+    step: draft
+    passes:
+      - mode
+      - prerelease
+      - token
+    reads:
+      - release-id
