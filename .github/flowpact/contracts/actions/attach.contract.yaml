@@ -80,3 +80,11 @@ consumers:
       - sbom
       - token
     reads: []
+  - from: .github/workflows/_typescript-release.yml
+    job: attach
+    step: '#4'
+    passes:
+      - path
+      - release-id
+      - token
+    reads: []
