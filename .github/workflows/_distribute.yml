@@ -22,8 +22,8 @@ name: Distribute
 #   latest, so a prerelease, or a patch of an older line, never moves it.
 # - Go Proxy asks proxy.golang.org for the module's new version, so pkg.go.dev lists it without
 #   waiting for someone to fetch it. Library modules, which have no assets, get only this.
-# - Apt Index, Sign InRelease, Sign Release and Apt Publish add the release's .deb assets to the
-#   org's apt repository, when the custom property go-release-features holds apt:
+# - Apt Index, Sign InRelease, Sign Release, Apt Publish and Apt Link add the release's .deb assets
+#   to the org's apt repository, when the custom property go-release-features holds apt:
 #   - Apt Index downloads the .deb assets, reads the suite's current Release and Packages files
 #     from the repository, replaces the entries of the same package, version and architecture
 #     with the new ones, which apt-ftparchive writes, and writes the suite's new Release with
@@ -40,6 +40,13 @@ name: Distribute
 #     of the bucket behind the repository from the Cloudflare secrets engine, and uploads the
 #     packages, then the Packages files and their by-hash copies, then Release, Release.gpg and
 #     InRelease, so an apt client that sees the new InRelease finds everything it lists.
+#   - Apt Link records a GitHub deployment to the environment apt, so the repository's page shows
+#     what was released last. It links to the suite's Packages file, which lists the new version;
+#     the apt repository has no web page. The environment is a label only: GitHub creates it with
+#     the first release, without protection rules, and nothing trusts it. The approval and OpenBao's
+#     roles stay with release, which records no deployment. It has a name of its own since GitHub
+#     shows only the newest successful deployment of an environment as active, so another channel's
+#     release would hide apt's.
 #
 # A broken version is withdrawn by releasing a new patch, and by moving latest off it; the release
 # stays, since it's immutable.
@@ -47,7 +54,8 @@ name: Distribute
 # No job checks out or runs the repository's code. Verify, Image and Go Proxy only read the release
 # and talk to GitHub's API, the registry and the module proxy, and hold no OIDC token. The apt jobs
 # read the release's .deb assets, which Verify verified, and the signing and publishing ones hold an
-# OIDC token for OpenBao, in the caller's release environment.
+# OIDC token for OpenBao, in the caller's release environment. Apt Link reads nothing, and its token
+# has no permissions.
 #
 # The apt repository is the bucket actions-fyi-apt, served at https://apt.actions.fyi:
 #   pool/main/<first letter>/<package>/<asset>.deb
@@ -345,6 +353,7 @@ jobs:
     outputs:
       tree: ${{ steps.release.outputs.tree }}
       release: ${{ steps.release.outputs.release }}
+      packages: ${{ steps.index.outputs.packages }}
     steps:
       # apt-ftparchive comes with apt-utils, which the ubuntu-26.04 image doesn't ship.
       - name: Install apt-ftparchive
@@ -397,6 +406,7 @@ jobs:
       # replaced, so a re-run adds nothing twice. Read over HTTPS with a query no cache has seen,
       # so Cloudflare's cache can't serve an older index.
       - name: Merge Index
+        id: index
         uses: actions/github-script@v9.0.0
         env:
           TREE: ${{ steps.debs.outputs.tree }}
@@ -463,6 +473,9 @@ jobs:
               core.info(`${file}: kept ${kept.length}, added ${fresh.length}.`);
             }
             core.exportVariable('ARCHITECTURES', architectures.join(' '));
+            // The Packages file Apt Link links to: one that holds a new entry, amd64's if it does.
+            const linked = byArchitecture.has('amd64') ? 'amd64' : [...byArchitecture.keys()].sort()[0];
+            core.setOutput('packages', `dists/${SUITE}/main/binary-${linked}/Packages`);
       - name: Write Release
         id: release
         env:
@@ -781,3 +794,23 @@ jobs:
               core.info(`Uploaded ${file}`);
             }
             core.notice(`Published ${files.filter((file) => file.startsWith('pool/')).length} package(s) to the ${env.SUITE} suite of https://apt.actions.fyi.`);
+
+  apt-link:
+    name: Apt Link
+    needs: [apt-index, apt-publish]
+    # Only records the deployment.
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
+    timeout-minutes: 5
+    # A label for the deployment, not a gate; see the header. GitHub records the deployment for the
+    # job itself, which needs no permission.
+    environment:
+      name: apt
+      url: https://apt.actions.fyi/${{ needs.apt-index.outputs.packages }}
+    permissions: {}
+    steps:
+      - name: Show Link
+        env:
+          URL: https://apt.actions.fyi/${{ needs.apt-index.outputs.packages }}
+        run: |
+          echo "::notice::$URL lists the release's packages."
