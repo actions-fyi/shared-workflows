@@ -33,6 +33,15 @@ name: Release npm
 #     so neither moves what npm install gets by default.
 #   - A version npm already holds with the same contents is skipped, so a re-run passes, and one
 #     that differs fails: npm never replaces a version.
+# - Link waits until the registry lists the version, which can take some minutes after npm accepted
+#   it, and records a GitHub deployment to the environment npm that links to the version's page, so
+#   the repository's page shows what was released last. The version is published by then, so one
+#   that isn't listed after 10 minutes is a warning, not a failure.
+#
+# Link's environment is a label only. GitHub creates it with the first release, without protection
+# rules, and nothing trusts it: the approval and npm's trusted publisher stay with release, which
+# records no deployment. It has a name of its own since GitHub shows only the newest successful
+# deployment of an environment as active, so another channel's release would hide npm's.
 #
 # Build and Publish are two jobs: installing and building runs the code of the dependencies, and a
 # job that can request an OIDC token could be made to publish something else with it. So Build holds
@@ -402,4 +411,41 @@ jobs:
           npm publish "$FILE" --registry "$REGISTRY/" --tag "$dist_tag" --access public \
             --provenance --ignore-scripts \
             || fail "npm didn't publish $PACKAGE $VERSION. If it asked to log in, the package's trusted publisher doesn't match: it must name $REPOSITORY, the caller's workflow file and the environment release, and allow npm publish."
-          echo "::notice::Published $PACKAGE $VERSION to npm with the dist-tag $dist_tag."
+          echo "::notice::npm accepted $PACKAGE $VERSION with the dist-tag $dist_tag. It can take some minutes until it can be installed, which the job Link waits for."
+
+  # Records the deployment; holds no OIDC token or secret, so it can't publish. It also runs when
+  # Publish skipped a version npm already holds, so a re-run records a deployment too.
+  link:
+    name: Link
+    needs: [check, publish]
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 15
+    # A label for the deployment, not a gate; see the top. GitHub records the deployment for the
+    # job itself, which needs no permission.
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/${{ needs.check.outputs.package }}/v/${{ needs.check.outputs.version }}
+    permissions:
+      contents: read # Let the egress firewall read its policy
+    steps:
+      # Asks for the document npm install reads. The registry's cache can keep an older one for some
+      # minutes. A failed request counts as not listed yet.
+      - name: Wait for Version
+        env:
+          PACKAGE: ${{ needs.check.outputs.package }}
+          VERSION: ${{ needs.check.outputs.version }}
+          REGISTRY: https://registry.npmjs.org
+          LIMIT: 600 # Seconds
+        run: |
+          response="$RUNNER_TEMP/npm-response.json"
+          until curl -fsS --max-time 30 -H 'Accept: application/vnd.npm.install-v1+json' \
+              -o "$response" "$REGISTRY/${PACKAGE/\//%2f}" \
+              && jq -e --arg version "$VERSION" '.versions | has($version)' "$response" > /dev/null; do
+            if (( SECONDS >= LIMIT )); then
+              echo "::warning::npm accepted $PACKAGE $VERSION, but doesn't list it after $((LIMIT / 60)) minutes. The release itself succeeded; the version should appear on its own."
+              exit 0
+            fi
+            echo "npm doesn't list $PACKAGE $VERSION yet."
+            sleep 15
+          done
+          echo "::notice::$PACKAGE $VERSION can be installed from npm."
