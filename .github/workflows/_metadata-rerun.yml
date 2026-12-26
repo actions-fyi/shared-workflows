@@ -110,12 +110,15 @@ jobs:
 
             // Whether a run is its workflow's newest pull request run on its branch. When the
             // newest can't be read, the run is left alone.
+            // The repository's runs, filtered by workflow: GitHub answers 404 for the runs of a
+            // workflow that an org ruleset adds, as the repository doesn't hold it.
             const newestOfBranch = async (r) => {
               try {
-                const { data } = await github.rest.actions.listWorkflowRuns({
-                  owner, repo, workflow_id: r.workflow_id, branch: r.head_branch, event: 'pull_request', per_page: 1,
-                });
-                if (data.workflow_runs[0]?.id === r.id) return true;
+                const newest = (await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+                  owner, repo, branch: r.head_branch, event: 'pull_request',
+                  created: `>=${r.created_at}`, per_page: 100,
+                })).find((other) => other.workflow_id === r.workflow_id);
+                if (newest?.id === r.id) return true;
                 core.notice(`${r.html_url} isn't the newest run on ${r.head_branch}, so it isn't re-run.`);
               } catch (error) {
                 core.warning(`Couldn't find the newest run on ${r.head_branch}: ${error.message}`);
