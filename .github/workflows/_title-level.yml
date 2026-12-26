@@ -458,10 +458,13 @@ jobs:
             const run = context.payload.workflow_run;
             // A re-run joins its workflow's concurrency group again, where it would cancel the run
             // of a push made since, which reads the title itself.
-            const { data: newest } = await github.rest.actions.listWorkflowRuns({
-              owner, repo, workflow_id: run.workflow_id, branch: run.head_branch, event: 'pull_request', per_page: 1,
-            });
-            if (newest.workflow_runs[0]?.id !== run.id) {
+            // The repository's runs, filtered by workflow: GitHub answers 404 for the runs of a
+            // workflow that an org ruleset adds, as the repository doesn't hold it.
+            const newest = (await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+              owner, repo, branch: run.head_branch, event: 'pull_request',
+              created: `>=${run.created_at}`, per_page: 100,
+            })).find((r) => r.workflow_id === run.workflow_id);
+            if (newest?.id !== run.id) {
               core.notice(`${run.html_url} isn't the newest run on ${run.head_branch}, so nothing is re-run.`);
               return;
             }

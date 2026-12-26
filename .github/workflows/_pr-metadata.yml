@@ -198,11 +198,14 @@ jobs:
             // pushes don't review the level again.
             // Only runs since the pull request was created: a branch name an earlier pull request
             // used doesn't count.
+            // The repository's runs, filtered by workflow: GitHub answers 404 for the runs of a
+            // workflow that an org ruleset adds, as the repository doesn't hold it.
             const created = new Date(pr.created_at).getTime();
-            const earlier = (await github.paginate(github.rest.actions.listWorkflowRuns, {
-              owner, repo, workflow_id: run.workflow_id, event: 'pull_request',
+            const earlier = (await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+              owner, repo, event: 'pull_request',
               branch: run.head_branch, created: `>=${pr.created_at}`, per_page: 100,
-            })).filter((r) => r.id < run.id
+            })).filter((r) => r.workflow_id === run.workflow_id
+              && r.id < run.id
               && new Date(r.created_at).getTime() >= created
               && r.head_repository?.full_name === run.head_repository?.full_name);
             core.setOutput('first-run', String(earlier.length === 0));
