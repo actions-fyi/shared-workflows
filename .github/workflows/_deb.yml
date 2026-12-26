@@ -261,7 +261,9 @@ jobs:
           [[ "$architecture" == "$ARCHITECTURE" ]] \
             || fail "The package's architecture is $architecture, not $ARCHITECTURE; take it from \${ARCH} in $CONFIG."
           file="$output/${package}_${VERSION}_${architecture}.deb"
-          mv -- "$deb" "$file"
+          # nfpm's own name differs only for a prerelease, whose - it writes as ~. A release's is the
+          # same already, and mv fails on a file it would move onto itself.
+          [[ "$deb" == "$file" ]] || mv -- "$deb" "$file"
           dpkg-deb --info "$file"
           dpkg-deb --contents "$file"
           sha256sum "$file"
