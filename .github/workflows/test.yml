@@ -1,7 +1,7 @@
 name: Test
 # Tests the lower-level shared workflow _screen.yml, which other shared workflows call rather than
-# any event. The top-level ones have callers of their own in this repository (actions-lock.yml,
-# zizmor.yml, renovate.yml), so their pull requests already run them.
+# any event. The top-level ones have callers of their own in this repository (zizmor.yml,
+# renovate.yml), so their pull requests already run them.
 #
 # Every call must pass:
 # - Screen calls _screen.yml with a harmless text, which must pass both the deterministic check and
