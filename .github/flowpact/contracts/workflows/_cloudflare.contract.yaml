@@ -13,7 +13,7 @@ interface:
       type: string
       required: false
       default: .
-      description: The directory of the Wrangler config, relative to the repository's root. It must hold the Wrangler config, package.json and its package-lock.json or pnpm-lock.yaml.
+      description: The directory of cloudflare.config.ts, relative to the repository's root. It must hold cloudflare.config.ts, package.json and its package-lock.json or pnpm-lock.yaml.
   outputs: {}
 consumers:
   - from: .github/workflows/cloudflare.yml
