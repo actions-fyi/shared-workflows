@@ -1,8 +1,8 @@
 name: Screen Text
 # A reusable workflow, not a ruleset workflow. It is meant to be called by workflows that post
-# Claude's output, before they post or return anything Claude wrote, e.g. _explain.yml
-# (introduced in actions-fyi/ruleset-workflows#13). It lives in actions-fyi/shared-workflows, which
-# releases it under immutable tags. Shared workflows in this repository call it as their sibling
+# Claude's output, before they post or return anything Claude wrote, e.g.
+# _claude-review.yml. It lives in actions-fyi/shared-workflows, which releases it under immutable
+# tags. Shared workflows in this repository call it as their sibling
 # with `uses: $/.github/workflows/_screen.yml`; workflows in other repositories, ruleset workflows
 # included, call it by full path and tag, because in a ruleset workflow, GitHub resolves `$/`
 # against the target repository, where this file doesn't exist.

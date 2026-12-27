@@ -33,12 +33,6 @@ consumers:
       - context
       - text
     reads: []
-  - from: .github/workflows/_explain.yml
-    job: screen
-    passes:
-      - context
-      - text
-    reads: []
   - from: .github/workflows/_pr-metadata.yml
     job: screen-description
     passes:

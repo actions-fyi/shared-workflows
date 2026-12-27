@@ -403,7 +403,8 @@ jobs:
           # token exchange requires the calling workflow on the target repository's default branch,
           # which a ruleset workflow never is. The post job posts as github-actions[bot].
           github_token: ${{ github.token }}
-          allowed_bots: octo-sts[bot]
+          # The bots whose commits land on people's pull requests: the lockfile's and flowpact's.
+          allowed_bots: actions-lock[bot],octo-sts[bot]
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
@@ -427,8 +428,8 @@ jobs:
 
             Actions are referenced by tag on purpose. .github/workflows/actions.lock pins
             each one, composite actions with the actions they call, and a workflow using an
-            action the lockfile doesn't list fails at startup; the org ruleset checks and
-            regenerates the lockfile. So a tag in uses:, or replacing a commit SHA with one,
+            action the lockfile doesn't list fails at startup; the Actions Lock app checks
+            and updates the lockfile. So a tag in uses:, or replacing a commit SHA with one,
             is not a finding. Reusable workflows of actions-fyi are called by tag too, which
             their trust policies require.
 

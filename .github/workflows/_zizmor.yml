@@ -63,19 +63,20 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      # Any ref is accepted, as long as it is one. Actions are pinned by actions.lock, which the org
-      # ruleset's lockfile check adds to every repository whose workflows use an action, and a
-      # workflow using an action it doesn't list fails at startup; composite actions are locked
-      # with the actions they call. The lockfile can't
-      # lock reusable workflows, but only actions-fyi's are used, and those may be called by tag:
-      # the OpenBao and Octo STS trust policies bind the tag ref, which a commit SHA doesn't match.
+      # Any ref is accepted, as long as it is one. Actions are pinned by actions.lock, which the
+      # Actions Lock app keeps in sync on pull requests, and in a repository that has one, a
+      # workflow using an action it doesn't list fails at startup. The app doesn't add a missing
+      # lockfile, so a repository without one runs its actions unpinned; composite actions are locked
+      # with the actions they call. The lockfile can't lock reusable workflows, but only actions-fyi's
+      # are used, and those may be called by tag: the OpenBao and Octo STS trust policies bind the tag
+      # ref, which a commit SHA doesn't match.
       # zizmor's patterns match a repository, not whether it's called as an action or a workflow,
       # so a third-party reusable workflow called by tag or branch passes too. That gap is accepted.
       # zizmor before 1.32 doesn't read the lockfile, so hash-pin would flag every action by tag.
       #
       # dangerous-triggers flags every workflow_run, issue_comment and pull_request_target
-      # trigger. The org's callers of _explain.yml, _coverage.yml, _vulncheck-upload.yml,
-      # _pr-metadata.yml and _claude.yml need the first two: they run after a pull request's
+      # trigger. The org's callers of _coverage.yml, _vulncheck-upload.yml, _pr-metadata.yml and
+      # _claude.yml need the first two: they run after a pull request's
       # checks, or on a comment, with the base branch's workflow and token. pr-metadata.yml also
       # follows the title edit relay, for _metadata-rerun.yml, which checks nothing out. Their files
       # are exempt by name. coverage.yml and vulncheck.yml come from a workflow template of
@@ -94,7 +95,6 @@ jobs:
                   "*": ref-pin
             dangerous-triggers:
               ignore:
-                - actions-lock-explain.yml
                 - claude.yml
                 - coverage.yml
                 - pr-metadata.yml
