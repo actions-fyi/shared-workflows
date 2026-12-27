@@ -403,7 +403,7 @@ jobs:
           # token exchange requires the calling workflow on the target repository's default branch,
           # which a ruleset workflow never is. The post job posts as github-actions[bot].
           github_token: ${{ github.token }}
-          allowed_bots: octo-sts[bot]
+          allowed_bots: octo-sts[bot],actions-lock[bot]
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
