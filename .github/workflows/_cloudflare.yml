@@ -16,10 +16,10 @@ name: Validate
 #
 # The config job decides whether there is anything to validate: a cloudflare.config.ts in the
 # working directory. If not, the dry-run job is skipped, and the run still succeeds, because the
-# config job does. A wrangler.json, wrangler.jsonc or wrangler.toml without a cloudflare.config.ts
-# fails the config job instead: cf doesn't read those files, and stops until cf migrate has
-# converted the project. Callers shouldn't filter by paths, because nearly any file can break a
-# bundle.
+# config job does. A wrangler.json, wrangler.jsonc or wrangler.toml there fails the config job
+# instead. Without a cloudflare.config.ts, cf stops until cf migrate has converted the project. Next
+# to one, cf ignores the file, which cf migrate leaves in place, so it has to be deleted. Callers
+# shouldn't filter by paths, because nearly any file can break a bundle.
 #
 # The dry-run job installs the locked dependencies, with npm ci or pnpm install --frozen-lockfile,
 # and runs cf deploy --dry-run, with npx --no-install or pnpm exec. That builds the project with the
@@ -125,11 +125,13 @@ jobs:
           where="$WORKING_DIRECTORY"
           [[ "${where%/}" == "." ]] && where="the repository's root"
           config=cloudflare.config.ts
+          for file in wrangler.json wrangler.jsonc wrangler.toml; do
+            [[ -f "$file" ]] || continue
+            [[ -f "$config" ]] \
+              || fail "There's a $file in $where, but no $config. cf doesn't read $file. Run npx cf@latest migrate there, delete $file and commit the result."
+            fail "There's a $file next to $config in $where. cf ignores $file, so the two can drift apart. Delete $file."
+          done
           if [[ ! -f "$config" ]]; then
-            for file in wrangler.json wrangler.jsonc wrangler.toml; do
-              [[ ! -f "$file" ]] \
-                || fail "There's a $file in $where, but no $config. cf doesn't read $file. Run npx cf@latest migrate there and commit the result."
-            done
             echo "::notice::No $config in $where. Nothing to validate."
             echo "found=false" >> "$GITHUB_OUTPUT"
             exit 0
