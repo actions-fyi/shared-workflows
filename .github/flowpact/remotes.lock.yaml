@@ -303,8 +303,8 @@ remotes:
       - artifact-id
       - artifact-url
       - artifact-digest
-  amannn/action-semantic-pull-request@v6.1.4:
-    sha: 66e72920af32222769c386d81f89656ebcb6d6d5
+  amannn/action-semantic-pull-request@v6.1.5:
+    sha: b0fd9c20aede61f407aa35cbbc880859a51ceac5
     kind: action
     using: node24
     inputs:
