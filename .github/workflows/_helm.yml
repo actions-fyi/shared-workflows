@@ -57,7 +57,7 @@ permissions: {}
 env:
   # Lints and installs the charts. Helm 3, which chart-testing is built and tested with.
   # renovate: datasource=github-releases depName=helm/helm
-  HELM_VERSION: v3.22.2
+  HELM_VERSION: v4.3.3
 
 defaults:
   run:
