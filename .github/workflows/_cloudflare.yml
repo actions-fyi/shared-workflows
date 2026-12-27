@@ -1,9 +1,9 @@
 name: Validate
 # A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
-# releases it under immutable tags, and holds the dry run of a Wrangler deployment: it validates
-# the Wrangler config and the bundle, without deploying anything and without Cloudflare
-# credentials. Workflows in other repositories call it by full path and tag; the workflow template
-# cloudflare.yml of actions-fyi/.github is the caller that repositories with a Wrangler config add.
+# releases it under immutable tags, and holds the dry run of a deployment with cf, Cloudflare's CLI:
+# it validates cloudflare.config.ts and the bundle, without deploying anything and without
+# Cloudflare credentials. Workflows in other repositories call it by full path and tag; the workflow
+# template cloudflare.yml of actions-fyi/.github is the caller that repositories with a Worker add.
 # This repository's own cloudflare.yml calls it with `$/`. It runs as part of the caller's run, in
 # the calling repository's context: the caller's event and token.
 #
@@ -14,16 +14,18 @@ name: Validate
 # A caller may also run it on pushes to the default branch. There it gates nothing: it reports a
 # default branch that broke without a pull request.
 #
-# The config job decides whether there is anything to validate: a wrangler.json, wrangler.jsonc
-# or wrangler.toml in the working directory. If not, the dry-run job is skipped, and the run still
-# succeeds, because the config job does. Callers shouldn't filter by paths, because nearly any file
-# can break a bundle.
+# The config job decides whether there is anything to validate: a cloudflare.config.ts in the
+# working directory. If not, the dry-run job is skipped, and the run still succeeds, because the
+# config job does. A wrangler.json, wrangler.jsonc or wrangler.toml without a cloudflare.config.ts
+# fails the config job instead: cf doesn't read those files, and stops until cf migrate has
+# converted the project. Callers shouldn't filter by paths, because nearly any file can break a
+# bundle.
 #
 # The dry-run job installs the locked dependencies, with npm ci or pnpm install --frozen-lockfile,
-# and runs wrangler deploy --dry-run, with npx --no-install or pnpm exec. That runs the [build]
-# command of the Wrangler config, bundles the code, reads the assets directory, prints the
-# bindings and the upload size, and exits without contacting Cloudflare. So
-# it fails on a config that doesn't parse, a missing entry point, and code that doesn't bundle.
+# and runs cf deploy --dry-run, with npx --no-install or pnpm exec. That builds the project with the
+# bundler it uses, Vite or Wrangler, validates the build output, prints the bindings and the upload
+# size, and exits without contacting Cloudflare. So it fails on a config that doesn't load, a
+# missing entry point, and code that doesn't bundle.
 # It doesn't verify that the KV namespaces, queues or account IDs the config names exist: that needs
 # a Cloudflare token, which this workflow must never hold.
 #
@@ -32,18 +34,18 @@ name: Validate
 #   or pnpm-lock.yaml. The packageManager field of package.json names the manager, and the lockfile
 #   does when the field is missing; a project that uses another package manager fails with an
 #   error that says so.
-# - Wrangler must be a locked dependency of that package, in devDependencies. It is never installed
-#   ad hoc: an unpinned Wrangler would run with whatever the job holds, and its version would
-#   change between runs. For npm the config job finds it in package-lock.json. For pnpm it finds it
-#   in package.json, and the frozen install fails when pnpm-lock.yaml doesn't lock what
-#   package.json declares.
-# - Only the Wrangler config in the working directory is validated, with its default environment.
+# - cf must be a locked dependency of that package, in devDependencies, where cf migrate puts it. It
+#   is never installed ad hoc: an unpinned cf would run with whatever the job holds, and its version
+#   would change between runs. The bundler is a dependency too, and cf fails without it. For npm
+#   the config job finds cf in package-lock.json. For pnpm it finds it in package.json, and the
+#   frozen install fails when pnpm-lock.yaml doesn't lock what package.json declares.
+# - Only the cloudflare.config.ts in the working directory is validated, in its default mode.
 #
 # pnpm comes from pnpm/action-setup, set up after Node.js, in the version that packageManager or
 # devEngines.packageManager of package.json pins, and in PNPM_VERSION below when neither does; see
 # _typescript.yml, which sets it up the same way. pnpm 11 and later fail the install when a
 # dependency has a build script that allowBuilds of pnpm-workspace.yaml neither allows nor denies,
-# so a project decides each one there, Wrangler's esbuild and workerd among them. A dry run needs
+# so a project decides each one there, the bundler's esbuild and workerd among them. A dry run needs
 # neither of those two to run, so denying them is enough; see the pnpm fixture.
 #
 # The dry-run job runs the repository's code: install scripts of its dependencies, and the build
@@ -60,15 +62,15 @@ name: Validate
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
 # anything runs:
-#   contents: read  # config: read the Wrangler config, package.json and the lockfile; dry-run:
+#   contents: read  # config: read cloudflare.config.ts, package.json and the lockfile; dry-run:
 #                   # check the repository out
 on:
   workflow_call:
     inputs:
       working-directory:
         description: >-
-          The directory of the Wrangler config, relative to the repository's root. It must hold the
-          Wrangler config, package.json and its package-lock.json or pnpm-lock.yaml.
+          The directory of cloudflare.config.ts, relative to the repository's root. It must hold
+          cloudflare.config.ts, package.json and its package-lock.json or pnpm-lock.yaml.
         type: string
         required: false
         default: .
@@ -92,7 +94,7 @@ jobs:
     runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-24.04-firewall' }}
     timeout-minutes: 5
     permissions:
-      contents: read # Read the Wrangler config, package.json and the lockfile
+      contents: read # Read cloudflare.config.ts, package.json and the lockfile
     outputs:
       found: ${{ steps.config.outputs.found }}
       manager: ${{ steps.config.outputs.manager }}
@@ -122,21 +124,19 @@ jobs:
           cd "$WORKING_DIRECTORY"
           where="$WORKING_DIRECTORY"
           [[ "${where%/}" == "." ]] && where="the repository's root"
-          config=""
-          for file in wrangler.json wrangler.jsonc wrangler.toml; do
-            if [[ -f "$file" ]]; then
-              config="$file"
-              break
-            fi
-          done
-          if [[ -z "$config" ]]; then
-            echo "::notice::No wrangler.json, wrangler.jsonc or wrangler.toml in $where. Nothing to validate."
+          config=cloudflare.config.ts
+          if [[ ! -f "$config" ]]; then
+            for file in wrangler.json wrangler.jsonc wrangler.toml; do
+              [[ ! -f "$file" ]] \
+                || fail "There's a $file in $where, but no $config. cf doesn't read $file. Run npx cf@latest migrate there and commit the result."
+            done
+            echo "::notice::No $config in $where. Nothing to validate."
             echo "found=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           [[ -f package.json ]] \
-            || fail "There's a $config in $where, but no package.json next to it. Add one that lists wrangler in devDependencies, and commit its lockfile."
+            || fail "There's a $config in $where, but no package.json next to it. Add one that lists cf in devDependencies, and commit its lockfile."
           jq -e 'type == "object"' package.json > /dev/null \
             || fail "package.json isn't a JSON object."
 
@@ -159,14 +159,14 @@ jobs:
           esac
           [[ -f "$lockfile" ]] \
             || fail "There's no $lockfile in $where. This workflow installs only from the lockfile. Commit $lockfile."
-          missing="wrangler isn't a locked dependency of the package in $where. Add wrangler to devDependencies in package.json and commit the updated $lockfile. Wrangler is never installed on its own."
+          missing="cf isn't a locked dependency of the package in $where. Add cf to devDependencies in package.json and commit the updated $lockfile. cf is never installed on its own."
           if [[ "$manager" == npm ]]; then
             # packages is the lockfile format of npm 7 and later, dependencies the one before.
-            jq -e '(.packages["node_modules/wrangler"] // .dependencies.wrangler) | type == "object"' \
+            jq -e '(.packages["node_modules/cf"] // .dependencies.cf) | type == "object"' \
               package-lock.json > /dev/null || fail "$missing"
           else
             # The frozen install fails when pnpm-lock.yaml doesn't lock what package.json declares.
-            jq -e '(.devDependencies.wrangler // .dependencies.wrangler) | type == "string"' \
+            jq -e '(.devDependencies.cf // .dependencies.cf) | type == "string"' \
               package.json > /dev/null || fail "$missing"
           fi
 
@@ -269,26 +269,27 @@ jobs:
       - name: Prune pnpm Store
         if: needs.config.outputs.manager == 'pnpm'
         run: pnpm store prune
-      # npx --no-install and pnpm exec run only the Wrangler that the install put in node_modules
-      # from the lockfile, and fail when there is none. No Cloudflare credentials are set, and none
-      # are needed: a dry run doesn't contact Cloudflare. The bundle is written outside the checkout
-      # and thrown away.
+      # npx --no-install and pnpm exec run only the cf that the install put in node_modules from
+      # the lockfile, and fail when there is none. No Cloudflare credentials are set, and none are
+      # needed: a dry run doesn't contact Cloudflare. The build output goes to .cloudflare in the
+      # working directory and is thrown away with the runner.
       - name: Dry-Run the Deployment
         env:
-          WRANGLER_SEND_METRICS: "false" # No usage metrics to Cloudflare
+          CF_SEND_TELEMETRY: "false" # No usage metrics to Cloudflare
+          WRANGLER_SEND_METRICS: "false" # The same for Wrangler, when it's the bundler
           FORCE_COLOR: "0" # Plain output, so the upload size can be read from it
         run: |
-          log="$RUNNER_TEMP/wrangler-dry-run.log"
+          log="$RUNNER_TEMP/cf-dry-run.log"
           if [[ "$MANAGER" == pnpm ]]; then
-            run=(pnpm exec wrangler)
+            run=(pnpm exec cf)
           else
-            run=(npx --no-install wrangler)
+            run=(npx --no-install cf)
           fi
-          "${run[@]}" deploy --dry-run --outdir "$RUNNER_TEMP/wrangler-dry-run" 2>&1 | tee "$log"
+          "${run[@]}" deploy --dry-run 2>&1 | tee "$log"
           # Only a line of this exact shape reaches the summary, never other output of the build.
           size="$(grep -m 1 -oE 'Total Upload: [0-9.]+ [A-Za-z]+ / gzip: [0-9.]+ [A-Za-z]+' "$log" || true)"
           {
-            echo "### Wrangler Dry Run"
+            echo "### Cloudflare Dry Run"
             echo
             echo "The dry run bundled the code. Nothing was deployed.${size:+ $size.}"
           } >> "$GITHUB_STEP_SUMMARY"
