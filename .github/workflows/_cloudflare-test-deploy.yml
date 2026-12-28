@@ -39,6 +39,8 @@ name: Deploy Test Worker
 #                          # slash at the end. The role must require exactly this as the token's
 #                          # audience.
 #   CLOUDFLARE_ACCOUNT_ID  # a secret: the account of the test Worker. The caller has to pass it on.
+#   LIVE_TEST_DOMAIN       # a variable: the test Worker's domain, without https://. Not needed when
+#                          # the caller sets version-url.
 #
 # The caller must let only one run at a time deploy and test, since there's one test Worker.
 #
@@ -62,13 +64,14 @@ on:
       version-url:
         description: >-
           An address of the test Worker that answers with the ID of the version that runs, from its
-          version metadata binding. The workflow waits until it names the new version.
+          version metadata binding. The workflow waits until it names the new version. By default,
+          it's /version at the domain in the environment's variable LIVE_TEST_DOMAIN.
         type: string
-        required: true
+        default: ""
       environment:
         description: >-
-          The caller's environment that holds the variable OPENBAO_ADDRESS and the secret
-          CLOUDFLARE_ACCOUNT_ID, and that the OpenBao role requires.
+          The caller's environment that holds the variables OPENBAO_ADDRESS and LIVE_TEST_DOMAIN and
+          the secret CLOUDFLARE_ACCOUNT_ID, and that the OpenBao role requires.
         type: string
         required: true
     secrets:
@@ -127,6 +130,7 @@ jobs:
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           BUILD: ${{ runner.temp }}/build
           WORKER: ${{ inputs.worker }}
+          LIVE_TEST_DOMAIN: ${{ vars.LIVE_TEST_DOMAIN }}
           VERSION_URL: ${{ inputs.version-url }}
         with:
           script: |
@@ -140,13 +144,18 @@ jobs:
                 return;
               }
             }
-            const SETTINGS = { OPENBAO_ADDRESS: /^https:\/\/[a-z0-9.-]+(:\d+)?$/, CLOUDFLARE_ACCOUNT_ID: /^[0-9a-f]{32}$/ };
+            const SETTINGS = {
+              OPENBAO_ADDRESS: /^https:\/\/[a-z0-9.-]+(:\d+)?$/,
+              CLOUDFLARE_ACCOUNT_ID: /^[0-9a-f]{32}$/,
+              ...(!env.VERSION_URL && { LIVE_TEST_DOMAIN: /^[a-z0-9.-]+$/ }),
+            };
             for (const [name, pattern] of Object.entries(SETTINGS)) {
               if (!pattern.test(env[name])) {
                 core.setFailed(`The setting ${name} of the caller's environment is missing or malformed. The top of _cloudflare-test-deploy.yml describes it.`);
                 return;
               }
             }
+            const versionUrl = env.VERSION_URL || `https://${env.LIVE_TEST_DOMAIN}/version`;
             if (!/^[a-z0-9][a-z0-9-]*-test$/.test(env.WORKER)) {
               core.setFailed('The input worker must be a name of lower-case letters, digits and dashes that ends in -test.');
               return;
@@ -264,11 +273,11 @@ jobs:
             let last = 'no answer';
             for (let seen = 0; seen < 5; await sleep(3)) {
               if (Date.now() > end) {
-                core.setFailed(`${env.VERSION_URL} doesn't name the new version within 3 minutes: ${last}.`);
+                core.setFailed(`${versionUrl} doesn't name the new version within 3 minutes: ${last}.`);
                 return;
               }
               try {
-                const response = await fetch(env.VERSION_URL, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
+                const response = await fetch(versionUrl, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
                 const text = (await response.text()).trim();
                 seen = response.ok && text === version ? seen + 1 : 0;
                 last = response.ok ? 'another version answers' : `HTTP ${response.status}`;
