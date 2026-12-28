@@ -15,7 +15,7 @@ name: Deploy Test Worker
 # The token comes from OpenBao, for the job's OIDC token. It has the permission Individual Workers
 # Editor for the test Worker alone. The worker input names both the OpenBao role and the secret,
 # test-deploy-<worker>, so each Worker has its own. The role must accept only this file at a v* tag
-# of this repository, in the merge queue of the Worker's repository.
+# of this repository, in the merge queue and the environment of the Worker's repository.
 #
 # It's a fixed account API token, in the KV v2 engine at ci/, under the key token. OpenBao can't mint
 # one per run from a Cloudflare OAuth grant: OAuth has no scope for a single Worker, and Cloudflare
@@ -33,7 +33,8 @@ name: Deploy Test Worker
 # build on Cloudflare, and so does each later change to them. This workflow only replaces the code,
 # the compatibility settings and the plain text variables.
 #
-# The caller's repository or organization has to set these variables:
+# The caller's environment that the input environment names has to set these variables. It should
+# admit only the merge queue's branches, gh-readonly-queue/<branch>/*:
 #   OPENBAO_ADDRESS        # the server, such as https://openbao.example.com, without a slash at the
 #                          # end. The role must require exactly this as the token's audience.
 #   CLOUDFLARE_ACCOUNT_ID  # the account of the test Worker
@@ -63,6 +64,12 @@ on:
           version metadata binding. The workflow waits until it names the new version.
         type: string
         required: true
+      environment:
+        description: >-
+          The caller's environment that holds the variables OPENBAO_ADDRESS and
+          CLOUDFLARE_ACCOUNT_ID, and that the OpenBao role requires.
+        type: string
+        required: true
     secrets:
       CF_ACCESS_CLIENT_ID:
         description: >-
@@ -82,16 +89,15 @@ jobs:
     # A private or internal repository runs this on BuildPulse's runner.
     runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
     timeout-minutes: 10
+    # deployment: false uses the environment without recording a deployment. The change isn't tested
+    # yet at this point, so the caller records one itself, once its test has passed.
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
     permissions:
       id-token: write # Request the OIDC token that OpenBao's role checks
-    # Variables of the caller's repository or organization, not inputs, which would come from the
-    # queued commit. But anyone who can push to the repository can also set its variables. So the
-    # address is the audience of the OIDC token too: another address gets a token that the real
-    # OpenBao refuses.
     env:
-      OPENBAO_ADDRESS: ${{ vars.OPENBAO_ADDRESS }}
       OPENBAO_AUTH_PATH: github-actions
-      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       # From this run, with the runtime token: no permission is needed.
       - name: Download Build
@@ -103,7 +109,15 @@ jobs:
       # leaves this script. The OpenBao token is revoked as soon as it has read Cloudflare's.
       - name: Deploy Version
         uses: actions/github-script@v9.0.0
+        # The settings are variables of the environment, not inputs, which would come from the queued
+        # commit. The queued commit can still name another environment, and GitHub falls back to
+        # variables of the repository, which anyone who can push may set. So the address is the
+        # audience of the OIDC token too: another address gets a token that the real OpenBao refuses.
+        # They are set here because GitHub only promises an environment's variables to a job that
+        # has started.
         env:
+          OPENBAO_ADDRESS: ${{ vars.OPENBAO_ADDRESS }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           BUILD: ${{ runner.temp }}/build
@@ -124,7 +138,7 @@ jobs:
             const SETTINGS = { OPENBAO_ADDRESS: /^https:\/\/[a-z0-9.-]+(:\d+)?$/, CLOUDFLARE_ACCOUNT_ID: /^[0-9a-f]{32}$/ };
             for (const [name, pattern] of Object.entries(SETTINGS)) {
               if (!pattern.test(env[name])) {
-                core.setFailed(`The variable ${name} of the repository or organization is missing or malformed. The top of _cloudflare-test-deploy.yml describes it.`);
+                core.setFailed(`The variable ${name} of the caller's environment is missing or malformed. The top of _cloudflare-test-deploy.yml describes it.`);
                 return;
               }
             }

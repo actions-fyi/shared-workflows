@@ -13,6 +13,10 @@ interface:
       type: string
       required: true
       description: 'The name of the artifact with the build, from the same run: worker.config.json and the directory bundle.'
+    environment:
+      type: string
+      required: true
+      description: The caller's environment that holds the variables OPENBAO_ADDRESS and CLOUDFLARE_ACCOUNT_ID, and that the OpenBao role requires.
     version-url:
       type: string
       required: true
