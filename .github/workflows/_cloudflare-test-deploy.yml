@@ -12,11 +12,15 @@ name: Deploy Test Worker
 # reads the build as data. The caller builds in a job of its own, without any credentials, and
 # uploads the directory .cloudflare/output/v1/workers/default of cf build as an artifact.
 #
-# The token comes from OpenBao, for the job's OIDC token, and lives for a few minutes. It has the
-# permission Individual Workers Editor for the test Worker alone. The worker input names both the
-# OpenBao role and the credentials, test-deploy-<worker>, so each Worker has its own. The role must
-# accept only this file at a v* tag of this repository, in the merge queue of the Worker's
-# repository.
+# The token comes from OpenBao, for the job's OIDC token. It has the permission Individual Workers
+# Editor for the test Worker alone. The worker input names both the OpenBao role and the secret,
+# test-deploy-<worker>, so each Worker has its own. The role must accept only this file at a v* tag
+# of this repository, in the merge queue of the Worker's repository.
+#
+# It's a fixed account API token, in the KV v2 engine at ci/, under the key token. OpenBao can't mint
+# one per run from a Cloudflare OAuth grant: OAuth has no scope for a single Worker, and Cloudflare
+# refused such a token when tried. A parent API token could mint them, but could also mint far wider
+# ones. So the token has to be replaced by hand before it expires.
 #
 # That permission is still wider than it sounds. Cloudflare doesn't check whether a token may use
 # what a version is bound to, so a token for one Worker can bind it to any queue, bucket or database
@@ -95,9 +99,8 @@ jobs:
         with:
           name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/build
-      # Gets the token, deploys and gives the token back, all in one step, so that neither the
-      # OpenBao token nor Cloudflare's leaves this script. Revoking the OpenBao token also revokes
-      # Cloudflare's, which is why that comes last.
+      # Gets the token and deploys in one step, so that neither the OpenBao token nor Cloudflare's
+      # leaves this script. The OpenBao token is revoked as soon as it has read Cloudflare's.
       - name: Deploy Version
         uses: actions/github-script@v9.0.0
         env:
@@ -185,7 +188,6 @@ jobs:
               return data;
             };
 
-            // A new token can take some seconds to work, so a refused request is tried again.
             const script = `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${env.WORKER}`;
             const cloudflare = async (token, route, body, headers = {}) => {
               for (let attempt = 1; ; attempt++) {
@@ -198,34 +200,43 @@ jobs:
                 if (response.ok && data.result?.id) return data.result.id;
                 const reason = (data.errors ?? []).map(({ code, message }) => `${message} (${code})`).join(', ');
                 const problem = `POST ${route} failed with HTTP ${response.status}${reason && `: ${reason}`}`;
-                const retry = [401, 403, 429].includes(response.status) || response.status >= 500;
+                const retry = response.status === 429 || response.status >= 500;
                 if (!retry || attempt === 5) throw new Error(problem);
                 core.info(`${problem}, attempt ${attempt} of 5; trying again.`);
                 await sleep(attempt * 3);
               }
             };
 
-            let version;
+            let token;
             try {
               const role = `test-deploy-${env.WORKER}`;
               const jwt = await core.getIDToken(env.OPENBAO_ADDRESS);
               const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role, jwt });
               baoToken = login.auth.client_token;
               core.setSecret(baoToken);
-              const { data } = await bao('GET', `cloudflare/creds/${role}`);
-              if (!data?.token) throw new Error(`cloudflare/creds/${role} returned no token.`);
-              core.setSecret(data.token);
+              const secret = await bao('GET', `ci/data/${role}`);
+              token = secret.data?.data?.token;
+              if (typeof token !== 'string' || !token) throw new Error(`the secret ci/${role} has no key token.`);
+              core.setSecret(token);
+              if (!/^[A-Za-z0-9_-]+$/.test(token)) throw new Error(`the token in ci/${role} holds a character that no Cloudflare token has, such as a space.`);
+            } catch (error) {
+              core.setFailed(`Getting the token for ${env.WORKER} failed: ${error.message}`);
+              return;
+            } finally {
+              if (baoToken) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+            }
+
+            let version;
+            try {
               // strict: fail when a binding can't be inherited, instead of leaving it out.
-              version = await cloudflare(data.token, 'versions?bindings_inherit=strict', form);
-              await cloudflare(data.token, 'deployments', JSON.stringify({
+              version = await cloudflare(token, 'versions?bindings_inherit=strict', form);
+              await cloudflare(token, 'deployments', JSON.stringify({
                 strategy: 'percentage',
                 versions: [{ version_id: version, percentage: 100 }],
               }), { 'Content-Type': 'application/json' });
             } catch (error) {
               core.setFailed(`Deploying ${env.WORKER} failed: ${error.message}`);
               return;
-            } finally {
-              if (baoToken) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
             }
             core.info(`Deployed version ${version} of ${env.WORKER}.`);
 
