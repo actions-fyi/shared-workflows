@@ -29,6 +29,11 @@ name: Deploy Test Worker
 # build on Cloudflare, and so does each later change to them. This workflow only replaces the code,
 # the compatibility settings and the plain text variables.
 #
+# The caller's repository or organization has to set these variables:
+#   OPENBAO_ADDRESS        # the server, such as https://openbao.example.com, without a slash at the
+#                          # end. The role must require exactly this as the token's audience.
+#   CLOUDFLARE_ACCOUNT_ID  # the account of the test Worker
+#
 # The caller must let only one run at a time deploy and test, since there's one test Worker.
 #
 # The calling job must grant the union of what the jobs below declare, or the call fails before
@@ -75,13 +80,14 @@ jobs:
     timeout-minutes: 10
     permissions:
       id-token: write # Request the OIDC token that OpenBao's role checks
-    # The deployment, as constants: a caller that could set the address and the audience would
-    # receive an OIDC token the real role accepts.
+    # Variables of the caller's repository or organization, not inputs, which would come from the
+    # queued commit. But anyone who can push to the repository can also set its variables. So the
+    # address is the audience of the OIDC token too: another address gets a token that the real
+    # OpenBao refuses.
     env:
-      OPENBAO_ADDRESS: https://secrets.actions.fyi
-      OPENBAO_JWT_AUDIENCE: https://secrets.actions.fyi
+      OPENBAO_ADDRESS: ${{ vars.OPENBAO_ADDRESS }}
       OPENBAO_AUTH_PATH: github-actions
-      CLOUDFLARE_ACCOUNT_ID: d19bee7fa197dbfa58d848803baf76fe
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
     steps:
       # From this run, with the runtime token: no permission is needed.
       - name: Download Build
@@ -109,6 +115,13 @@ jobs:
             for (const name of ['CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET']) {
               if (env[name] && !/^[A-Za-z0-9._-]+$/.test(env[name])) {
                 core.setFailed(`The secret ${name} may only hold letters, digits, '.', '_' and '-'.`);
+                return;
+              }
+            }
+            const SETTINGS = { OPENBAO_ADDRESS: /^https:\/\/[a-z0-9.-]+(:\d+)?$/, CLOUDFLARE_ACCOUNT_ID: /^[0-9a-f]{32}$/ };
+            for (const [name, pattern] of Object.entries(SETTINGS)) {
+              if (!pattern.test(env[name])) {
+                core.setFailed(`The variable ${name} of the repository or organization is missing or malformed. The top of _cloudflare-test-deploy.yml describes it.`);
                 return;
               }
             }
@@ -195,7 +208,7 @@ jobs:
             let version;
             try {
               const role = `test-deploy-${env.WORKER}`;
-              const jwt = await core.getIDToken(env.OPENBAO_JWT_AUDIENCE);
+              const jwt = await core.getIDToken(env.OPENBAO_ADDRESS);
               const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role, jwt });
               baoToken = login.auth.client_token;
               core.setSecret(baoToken);
