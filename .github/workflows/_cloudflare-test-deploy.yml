@@ -2,15 +2,18 @@ name: Deploy Test Worker
 # A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
 # releases it under immutable tags, and deploys a built Worker to its test deployment, so that the
 # caller can test a change on Cloudflare before it's merged. It runs as part of the caller's run, in
-# the calling repository's context.
+# the calling repository's context. The workflow template cloudflare-test-deploy.yml of
+# actions-fyi/.github is the caller that repositories add. A repository with a live test of its own
+# calls this from a workflow with another file name, and tests in a later job.
 #
 # The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
 #
 # Callers run it on merge_group, where everything else in the run comes from the queued commit, the
 # calling workflow included. So this file, at its immutable tag, is the only one that gets to see a
 # Cloudflare token, and it never runs the code it uploads: it doesn't check the repository out, and
-# reads the build as data. The caller builds in a job of its own, without any credentials, and
-# uploads the directory .cloudflare/output/v1/workers/default of cf build as an artifact.
+# reads the build as data. The caller builds in a job before it, with _typescript.yml, which has no
+# credentials: it runs a script such as "cf build --mode live-test", and hands on the directory
+# .cloudflare/output/v1/workers/default as an artifact.
 #
 # The token comes from OpenBao, for the job's OIDC token. It has the permission Individual Workers
 # Editor for the test Worker alone. The worker input names both the OpenBao role and the secret,

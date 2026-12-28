@@ -44,6 +44,8 @@ jobs:
     uses: $/.github/workflows/_typescript.yml
     with:
       working-directory: .github/fixtures/typescript
+      artifact-path: .output/build
+      artifact-name: typescript-fixture-build
 
   fixture-pnpm:
     name: pnpm Fixture
@@ -54,3 +56,25 @@ jobs:
     uses: $/.github/workflows/_typescript.yml
     with:
       working-directory: .github/fixtures/typescript-pnpm
+
+  fixture-artifact:
+    name: Fixture Artifact
+    needs: fixture
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 5
+    permissions:
+      contents: read # Let the egress firewall read its policy
+    steps:
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: typescript-fixture-build
+          path: ${{ runner.temp }}/build
+      - name: Check Artifact
+        shell: bash
+        run: |
+          if [[ "$(cat "$RUNNER_TEMP/build/index.txt")" != built ]]; then
+            echo "::error::The artifact doesn't hold what the fixture's build script wrote."
+            exit 1
+          fi

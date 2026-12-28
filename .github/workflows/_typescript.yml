@@ -77,6 +77,10 @@ name: Test
 # the artifact's contract, which the checks of other languages follow too. Without the file,
 # nothing is handed on.
 #
+# Build output: with the artifact-path input, the check job hands on what the scripts wrote there, as
+# the artifact that artifact-name names, for a later job of the caller, such as a deployment. That is
+# the output of code the change can edit, so a job with credentials must read it as data.
+#
 # API level, on pull requests, for a published library only: a package.json that isn't private and
 # names an entry other packages import (exports, types, typings or main), with a tsconfig.json next
 # to it. An application, such as a Worker or an action, has no API another package imports, so it
@@ -128,6 +132,20 @@ on:
         type: string
         required: false
         default: typescript
+      artifact-path:
+        description: >-
+          A file or directory the scripts write, relative to the working directory, to hand on as
+          an artifact. Nothing is handed on when it's empty, and the check fails when the scripts
+          didn't write it.
+        type: string
+        required: false
+        default: ""
+      artifact-name:
+        description: >-
+          The name of the artifact with artifact-path.
+        type: string
+        required: false
+        default: build
       minor-types:
         description: >-
           The Conventional Commits types that declare a minor change, separated by spaces or commas.
@@ -315,8 +333,10 @@ jobs:
     # a re-run replaces. Keyed on the ref alone, a job of an older push that started late, behind a
     # queue, cancelled the newer push's job. Older pushes' runs are the caller's to cancel, with a
     # workflow-level concurrency group, as go.yml and typescript.yml of this repository do.
+    # The group also holds the scripts and the artifact, so a build for a deployment and the
+    # required check of the same commit don't cancel each other.
     concurrency:
-      group: typescript-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}
+      group: typescript-${{ github.ref }}-${{ github.event.pull_request.head.sha || github.sha }}-${{ inputs.working-directory }}-${{ inputs.scripts }}-${{ inputs.artifact-path && inputs.artifact-name }}
       cancel-in-progress: true
     permissions:
       contents: read # Check the package out
@@ -490,6 +510,19 @@ jobs:
           path: ${{ runner.temp }}/coverage/cobertura.xml
           retention-days: 1
           if-no-files-found: error
+          overwrite: true
+
+      # Only after every script passed. Hidden files are included, because some tools build into a
+      # hidden directory, such as .cloudflare.
+      - name: Upload Artifact
+        if: inputs.artifact-path != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ inputs.working-directory }}/${{ inputs.artifact-path }}
+          retention-days: 1
+          if-no-files-found: error
+          include-hidden-files: true
           overwrite: true
 
   # How the pull request changes the package's exported API; see API level at the top. A package
