@@ -25,9 +25,9 @@ name: Deploy Test Worker
 # inherited from the version before, and the upload fails when that one lacks it. Secrets are
 # inherited too.
 #
-# So the first version, its queues, triggers, address and secrets come from a deployment by hand, and
-# so does each later change to them. This workflow only replaces the code, the compatibility settings
-# and the plain text variables.
+# So the first version, its queues, triggers, address and secrets come from elsewhere, such as a
+# build on Cloudflare, and so does each later change to them. This workflow only replaces the code,
+# the compatibility settings and the plain text variables.
 #
 # The caller must let only one run at a time deploy and test, since there's one test Worker.
 #
