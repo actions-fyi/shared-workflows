@@ -27,8 +27,12 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'anthropics/claude-code-action@v1.0.298'
     '.github/workflows/_cloudflare-test-deploy.yml':
+        - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/github-script@v9.0.0'
+        - 'actions/setup-node@v7.2.0'
+        - 'actions/upload-artifact@v7.0.2'
+        - 'pnpm/action-setup@v6.1.1'
     '.github/workflows/_cloudflare.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v7.2.0'
