@@ -187,7 +187,8 @@ workflows:
     '.github/workflows/renovate.yml': []
     '.github/workflows/test.yml': []
     '.github/workflows/title-edit.yml': []
-    '.github/workflows/typescript.yml': []
+    '.github/workflows/typescript.yml':
+        - 'actions/download-artifact@v8.0.2'
     '.github/workflows/zizmor.yml': []
 dependencies:
     'actions/attest@v4.2.2':
