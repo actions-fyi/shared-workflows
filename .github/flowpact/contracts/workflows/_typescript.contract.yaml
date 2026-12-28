@@ -9,6 +9,16 @@ triggers:
   - workflow_call
 interface:
   inputs:
+    artifact-name:
+      type: string
+      required: false
+      default: build
+      description: The name of the artifact with artifact-path.
+    artifact-path:
+      type: string
+      required: false
+      default: ''
+      description: A file or directory the scripts write, relative to the working directory, to hand on as an artifact. Nothing is handed on when it's empty, and the check fails when the scripts didn't write it.
     coverage-file:
       type: string
       required: false
@@ -50,6 +60,8 @@ consumers:
   - from: .github/workflows/typescript.yml
     job: fixture
     passes:
+      - artifact-name
+      - artifact-path
       - working-directory
     reads: []
   - from: .github/workflows/typescript.yml
