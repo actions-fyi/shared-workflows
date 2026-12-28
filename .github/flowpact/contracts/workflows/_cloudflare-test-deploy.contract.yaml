@@ -16,11 +16,12 @@ interface:
     environment:
       type: string
       required: true
-      description: The caller's environment that holds the variable OPENBAO_ADDRESS and the secret CLOUDFLARE_ACCOUNT_ID, and that the OpenBao role requires.
+      description: The caller's environment that holds the variables OPENBAO_ADDRESS and LIVE_TEST_DOMAIN and the secret CLOUDFLARE_ACCOUNT_ID, and that the OpenBao role requires.
     version-url:
       type: string
-      required: true
-      description: An address of the test Worker that answers with the ID of the version that runs, from its version metadata binding. The workflow waits until it names the new version.
+      required: false
+      default: ''
+      description: An address of the test Worker that answers with the ID of the version that runs, from its version metadata binding. The workflow waits until it names the new version. By default, it's /version at the domain in the environment's variable LIVE_TEST_DOMAIN.
     worker:
       type: string
       required: true
