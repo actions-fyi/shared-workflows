@@ -1,0 +1,237 @@
+name: Deploy Test Worker
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags, and deploys a built Worker to its test deployment, so that the
+# caller can test a change on Cloudflare before it's merged. It runs as part of the caller's run, in
+# the calling repository's context.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# Callers run it on merge_group, where everything else in the run comes from the queued commit, the
+# calling workflow included. So this file, at its immutable tag, is the only one that gets to see a
+# Cloudflare token, and it never runs the code it uploads: it doesn't check the repository out, and
+# reads the build as data. The caller builds in a job of its own, without any credentials, and
+# uploads the directory .cloudflare/output/v1/workers/default of cf build as an artifact.
+#
+# The token comes from OpenBao, for the job's OIDC token, and lives for a few minutes. It has the
+# permission Individual Workers Editor for the test Worker alone. The worker input names both the
+# OpenBao role and the credentials, test-deploy-<worker>, so each Worker has its own. The role must
+# accept only this file at a v* tag of this repository, in the merge queue of the Worker's
+# repository.
+#
+# That permission is still wider than it sounds. Cloudflare doesn't check whether a token may use
+# what a version is bound to, so a token for one Worker can bind it to any queue, bucket or database
+# of the account. This is why the token must not reach queued code, and why this workflow never takes
+# a binding from the build. Every binding other than plain text and the version's own metadata is
+# inherited from the version before, and the upload fails when that one lacks it. Secrets are
+# inherited too.
+#
+# So the first version, its queues, triggers, address and secrets come from a deployment by hand, and
+# so does each later change to them. This workflow only replaces the code, the compatibility settings
+# and the plain text variables.
+#
+# The caller must let only one run at a time deploy and test, since there's one test Worker.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   id-token: write  # deploy: log in to OpenBao
+on:
+  workflow_call:
+    inputs:
+      worker:
+        description: >-
+          The name of the test Worker, which must end in -test. The build must be for this Worker.
+        type: string
+        required: true
+      artifact:
+        description: >-
+          The name of the artifact with the build, from the same run: worker.config.json and the
+          directory bundle.
+        type: string
+        required: true
+      version-url:
+        description: >-
+          An address of the test Worker that answers with the ID of the version that runs, from its
+          version metadata binding. The workflow waits until it names the new version.
+        type: string
+        required: true
+    secrets:
+      CF_ACCESS_CLIENT_ID:
+        description: >-
+          The client ID of the Cloudflare Access service token in front of OpenBao.
+        required: false
+      CF_ACCESS_CLIENT_SECRET:
+        description: >-
+          The client secret of the Cloudflare Access service token in front of OpenBao.
+        required: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy
+    # Uploads files to Cloudflare; runs none of the caller's code.
+    # A private or internal repository runs this on BuildPulse's runner.
+    runs-on: ${{ github.event.repository.private && 'bp-ubuntu-latest-x64-1x' || 'ubuntu-26.04' }}
+    timeout-minutes: 10
+    permissions:
+      id-token: write # Request the OIDC token that OpenBao's role checks
+    # The deployment, as constants: a caller that could set the address and the audience would
+    # receive an OIDC token the real role accepts.
+    env:
+      OPENBAO_ADDRESS: https://secrets.actions.fyi
+      OPENBAO_JWT_AUDIENCE: https://secrets.actions.fyi
+      OPENBAO_AUTH_PATH: github-actions
+      CLOUDFLARE_ACCOUNT_ID: d19bee7fa197dbfa58d848803baf76fe
+    steps:
+      # From this run, with the runtime token: no permission is needed.
+      - name: Download Build
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ inputs.artifact }}
+          path: ${{ runner.temp }}/build
+      # Gets the token, deploys and gives the token back, all in one step, so that neither the
+      # OpenBao token nor Cloudflare's leaves this script. Revoking the OpenBao token also revokes
+      # Cloudflare's, which is why that comes last.
+      - name: Deploy Version
+        uses: actions/github-script@v9.0.0
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          BUILD: ${{ runner.temp }}/build
+          WORKER: ${{ inputs.worker }}
+          VERSION_URL: ${{ inputs.version-url }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const env = process.env;
+            const sleep = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+            for (const name of ['CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET']) {
+              if (env[name] && !/^[A-Za-z0-9._-]+$/.test(env[name])) {
+                core.setFailed(`The secret ${name} may only hold letters, digits, '.', '_' and '-'.`);
+                return;
+              }
+            }
+            if (!/^[a-z0-9][a-z0-9-]*-test$/.test(env.WORKER)) {
+              core.setFailed('The input worker must be a name of lower-case letters, digits and dashes that ends in -test.');
+              return;
+            }
+
+            // The build is data from the caller. Only what is named here gets into the upload.
+            const TYPES = { '.js': 'application/javascript+module', '.mjs': 'application/javascript+module', '.wasm': 'application/wasm' };
+            const form = new FormData();
+            try {
+              const config = JSON.parse(fs.readFileSync(path.join(env.BUILD, 'worker.config.json'), 'utf8'));
+              if (config.name !== env.WORKER) throw new Error(`it is for the Worker ${config.name}, not ${env.WORKER}`);
+              const bindings = Object.entries(config.env ?? {}).map(([name, binding]) => {
+                if (binding.type === 'text') return { name, type: 'plain_text', text: String(binding.value) };
+                if (binding.type === 'version-metadata') return { name, type: 'version_metadata' };
+                return { name, type: 'inherit' };
+              });
+              form.set('metadata', new Blob([JSON.stringify({
+                main_module: config.manifest.mainModule,
+                compatibility_date: config.compatibilityDate,
+                compatibility_flags: config.compatibilityFlags ?? [],
+                bindings,
+                keep_bindings: ['secret_text', 'secret_key'],
+                annotations: { 'workers/message': `${context.repo.repo} ${context.sha.slice(0, 7)}` },
+              })], { type: 'application/json' }));
+              const bundle = path.join(env.BUILD, 'bundle');
+              for (const entry of fs.readdirSync(bundle, { recursive: true, withFileTypes: true })) {
+                if (entry.isDirectory()) continue;
+                const file = path.relative(bundle, path.join(entry.parentPath, entry.name)).split(path.sep).join('/');
+                if (file.endsWith('.map')) continue;
+                const type = TYPES[path.extname(file)];
+                if (!entry.isFile() || !type) throw new Error(`the bundle holds ${file}, which this workflow can't upload`);
+                form.set(file, new Blob([fs.readFileSync(path.join(bundle, file))], { type }), file);
+              }
+              if (!form.has(config.manifest.mainModule)) throw new Error(`the bundle lacks ${config.manifest.mainModule}`);
+            } catch (error) {
+              core.setFailed(`The build can't be deployed: ${error.message}.`);
+              return;
+            }
+
+            const access = env.CF_ACCESS_CLIENT_ID && env.CF_ACCESS_CLIENT_SECRET
+              ? { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET }
+              : {};
+            let baoToken = '';
+            const bao = async (method, route, body) => {
+              const response = await fetch(`${env.OPENBAO_ADDRESS}/v1/${route}`, {
+                method,
+                headers: { ...access, ...(baoToken && { 'X-Vault-Token': baoToken }), 'Content-Type': 'application/json' },
+                body: body && JSON.stringify(body),
+              });
+              const text = await response.text();
+              // OpenBao's own errors say what failed; Access answers with a page, which isn't printed.
+              let data = {};
+              try { data = text ? JSON.parse(text) : {}; } catch {}
+              if (!response.ok) {
+                for (const error of data.errors ?? []) core.info(`OpenBao: ${error}`);
+                throw new Error(`${method} ${route} failed with HTTP ${response.status}.`);
+              }
+              return data;
+            };
+
+            // A new token can take some seconds to work, so a refused request is tried again.
+            const script = `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${env.WORKER}`;
+            const cloudflare = async (token, route, body, headers = {}) => {
+              for (let attempt = 1; ; attempt++) {
+                const response = await fetch(`${script}/${route}`, {
+                  method: 'POST',
+                  headers: { ...headers, Authorization: `Bearer ${token}` },
+                  body,
+                });
+                const data = await response.json().catch(() => ({}));
+                if (response.ok && data.result?.id) return data.result.id;
+                const reason = (data.errors ?? []).map(({ code, message }) => `${message} (${code})`).join(', ');
+                const problem = `POST ${route} failed with HTTP ${response.status}${reason && `: ${reason}`}`;
+                const retry = [401, 403, 429].includes(response.status) || response.status >= 500;
+                if (!retry || attempt === 5) throw new Error(problem);
+                core.info(`${problem}, attempt ${attempt} of 5; trying again.`);
+                await sleep(attempt * 3);
+              }
+            };
+
+            let version;
+            try {
+              const role = `test-deploy-${env.WORKER}`;
+              const jwt = await core.getIDToken(env.OPENBAO_JWT_AUDIENCE);
+              const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role, jwt });
+              baoToken = login.auth.client_token;
+              core.setSecret(baoToken);
+              const { data } = await bao('GET', `cloudflare/creds/${role}`);
+              if (!data?.token) throw new Error(`cloudflare/creds/${role} returned no token.`);
+              core.setSecret(data.token);
+              // strict: fail when a binding can't be inherited, instead of leaving it out.
+              version = await cloudflare(data.token, 'versions?bindings_inherit=strict', form);
+              await cloudflare(data.token, 'deployments', JSON.stringify({
+                strategy: 'percentage',
+                versions: [{ version_id: version, percentage: 100 }],
+              }), { 'Content-Type': 'application/json' });
+            } catch (error) {
+              core.setFailed(`Deploying ${env.WORKER} failed: ${error.message}`);
+              return;
+            } finally {
+              if (baoToken) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+            }
+            core.info(`Deployed version ${version} of ${env.WORKER}.`);
+
+            // Several answers in a row, as Cloudflare's servers don't all switch at the same moment.
+            const end = Date.now() + 3 * 60 * 1000;
+            let last = 'no answer';
+            for (let seen = 0; seen < 5; await sleep(3)) {
+              if (Date.now() > end) {
+                core.setFailed(`${env.VERSION_URL} doesn't name the new version within 3 minutes: ${last}.`);
+                return;
+              }
+              try {
+                const response = await fetch(env.VERSION_URL, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
+                const text = (await response.text()).trim();
+                seen = response.ok && text === version ? seen + 1 : 0;
+                last = response.ok ? 'another version answers' : `HTTP ${response.status}`;
+              } catch (error) {
+                seen = 0;
+                last = error.message;
+              }
+            }
+            core.notice(`Version ${version} of ${env.WORKER} answers.`);
