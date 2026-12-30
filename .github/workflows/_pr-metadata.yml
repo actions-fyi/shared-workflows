@@ -481,16 +481,16 @@ jobs:
             --allowedTools "Read(./**),Glob,Grep"
             --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Read(./.git/**),Read(//proc/**),Read(//sys/**),Read(/${{ runner.temp }}/**),Read(~/.*),Read(~/.*/**)"
             --json-schema '{"type":"object","properties":{"title":{"type":"string","description":"The new pull request title"}},"required":["title"],"additionalProperties":false}'
-      # Claude's title isn't printed here, because it hasn't been screened yet.
+      # Claude's title isn't printed here, because it hasn't been screened yet. It is read from the
+      # action's output file: GitHub prints a step's env in the log, so the action's output can't be
+      # passed in one.
       - name: Check Title
         id: check
         if: steps.claude.outputs.structured_output != ''
         env:
-          # Parsed in the script: a step's env is evaluated even when its if skips the step, and
-          # fromJSON fails on an empty output.
-          OUTPUT: ${{ steps.claude.outputs.structured_output }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
         run: |
-          TITLE=$(jq -r '.title // ""' <<< "$OUTPUT")
+          TITLE=$(jq -r '[.[] | select(.type == "result")] | last | .structured_output.title // ""' "$EXECUTION_FILE")
           # A control character, such as a newline, would also break the job output. The org's
           # title check fails a subject that contains a comma; the match ends at its first character.
           types=$(grep -v '^[[:space:]]*$' <<< "$TITLE_TYPES" | paste -sd'|')
@@ -884,16 +884,16 @@ jobs:
             --allowedTools "Read(./**),Glob,Grep"
             --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Read(./.git/**),Read(//proc/**),Read(//sys/**),Read(/${{ runner.temp }}/**),Read(~/.*),Read(~/.*/**)"
             --json-schema '{"type":"object","properties":{"description":{"type":"string","description":"The pull request description in GitHub Markdown"}},"required":["description"],"additionalProperties":false}'
-      # Claude's description isn't printed here, because it hasn't been screened yet.
+      # Claude's description isn't printed here, because it hasn't been screened yet. It is read from the
+      # action's output file: GitHub prints a step's env in the log, so the action's output can't be
+      # passed in one.
       - name: Read Description
         id: read
         if: steps.claude.outputs.structured_output != ''
         env:
-          # Parsed in the script: a step's env is evaluated even when its if skips the step, and
-          # fromJSON fails on an empty output.
-          OUTPUT: ${{ steps.claude.outputs.structured_output }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
         run: |
-          text=$(jq -r '.description // ""' <<< "$OUTPUT")
+          text=$(jq -r '[.[] | select(.type == "result")] | last | .structured_output.description // ""' "$EXECUTION_FILE")
           if [[ -z "${text//[[:space:]]/}" ]]; then
             echo "::error::Claude returned no description."
             exit 1
