@@ -46,6 +46,15 @@ name: Test
 #   the ones it doesn't. Every script runs even after one failed, so a pull request sees all its
 #   failures at once; the job summary lists each result, and each failure is an error annotation.
 #   A package that defines none of them passes with a notice.
+# - Lints the package's tracked JavaScript and TypeScript files with oxlint, type-aware, in the
+#   versions of OXLINT_VERSION and OXLINT_TSGOLINT_VERSION below. A promise that is neither awaited
+#   nor handled, one passed where none is expected and an await of something that isn't a promise
+#   fail the check: a Worker can end before a promise nobody awaits settles. The rest of oxlint's
+#   default rules, the correctness category, only annotate. The package's own .oxlintrc.json applies
+#   when it has one, except to the promise rules. It runs after the scripts, because the typecheck
+#   script may generate types it reads. A package that depends on oxlint is skipped: it lints in its
+#   lint script, with its own version and rules. The types come from TypeScript 7, whatever version
+#   the package uses, so a tsconfig.json with an option TypeScript 7 removed, such as baseUrl, fails.
 # - Fails when a tracked file changed: a script that rewrites the lockfile, or generated files that
 #   weren't committed. Untracked files are ignored, since build output often isn't in .gitignore.
 #
@@ -166,6 +175,12 @@ env:
   # Compares the exported API of a published library; see API level at the top.
   # renovate: datasource=npm depName=semver-checks
   SEMVER_CHECKS_VERSION: 0.18.0
+  # Lints a package that doesn't depend on oxlint itself; see the top.
+  # renovate: datasource=npm depName=oxlint
+  OXLINT_VERSION: 1.100.0
+  # Gives oxlint the types; its version starts with the TypeScript version it's built on.
+  # renovate: datasource=npm depName=oxlint-tsgolint
+  OXLINT_TSGOLINT_VERSION: 7.1.2000
 
 defaults:
   run:
@@ -434,6 +449,7 @@ jobs:
           (( status != 0 )) && grep -q ERR_PNPM_AUDIT_NO_PACKAGES <<< "$output" && none
           exit "$status"
       - name: Run Scripts
+        id: scripts
         env:
           SCRIPTS: ${{ inputs.scripts }}
         run: |
@@ -468,6 +484,36 @@ jobs:
             echo "::notice::package.json defines none of these scripts, so none ran: ${names[*]}"
           fi
           (( ${#failed[@]} == 0 ))
+      # Also after a script failed, so a pull request sees all its failures at once. Only tracked
+      # files, because build output often isn't in .gitignore. Both packages pin their platform
+      # binaries to their own version, so nothing else is resolved at install time.
+      - name: Run Oxlint
+        if: "!cancelled() && steps.scripts.outcome != 'skipped'"
+        run: |
+          if jq -e '(.dependencies // {}) + (.devDependencies // {}) | has("oxlint")' package.json > /dev/null; then
+            echo "::notice::The package depends on oxlint itself, so its lint script is the one that runs it."
+            exit 0
+          fi
+          files="$RUNNER_TEMP/oxlint-files"
+          git ls-files -z -- '*.ts' '*.tsx' '*.mts' '*.cts' '*.js' '*.jsx' '*.mjs' '*.cjs' \
+            '*.astro' '*.svelte' '*.vue' > "$files"
+          if [[ ! -s "$files" ]]; then
+            echo "::notice::The package has no JavaScript or TypeScript files to lint."
+            exit 0
+          fi
+          mkdir "$RUNNER_TEMP/oxlint"
+          (
+            cd "$RUNNER_TEMP/oxlint"
+            npm init -y > /dev/null
+            npm install --ignore-scripts --no-audit --no-fund \
+              "oxlint@$OXLINT_VERSION" "oxlint-tsgolint@$OXLINT_TSGOLINT_VERSION"
+            npm audit signatures
+          )
+          PATH="$RUNNER_TEMP/oxlint/node_modules/.bin:$PATH"
+          xargs -0 oxlint --type-aware --format github --no-error-on-unmatched-pattern \
+            --deny typescript/no-floating-promises \
+            --deny typescript/no-misused-promises \
+            --deny typescript/await-thenable < "$files"
       - name: Check for Changed Files
         run: |
           changed="$(git status --porcelain --untracked-files=no -- .)"
