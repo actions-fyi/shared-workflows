@@ -18,12 +18,10 @@ interface:
       required: false
       default: false
       description: 'For test.yml only: pass when the text is blocked, and fail when it is judged clean.'
-    text:
-      type: string
-      required: true
-      description: The text to screen.
   secrets:
     CLAUDE_CODE_OAUTH_TOKEN:
+      required: true
+    TEXT:
       required: true
   outputs: {}
 consumers:
@@ -31,44 +29,37 @@ consumers:
     job: screen
     passes:
       - context
-      - text
     reads: []
   - from: .github/workflows/_pr-metadata.yml
     job: screen-description
     passes:
       - context
-      - text
     reads: []
   - from: .github/workflows/_pr-metadata.yml
     job: screen-title
     passes:
       - context
-      - text
     reads: []
   - from: .github/workflows/test.yml
     job: screen
     passes:
       - context
-      - text
     reads: []
   - from: .github/workflows/test.yml
     job: screen-block-credential
     passes:
       - context
       - expect-block
-      - text
     reads: []
   - from: .github/workflows/test.yml
     job: screen-block-token
     passes:
       - context
       - expect-block
-      - text
     reads: []
   - from: .github/workflows/test.yml
     job: screen-block-token-base64
     passes:
       - context
       - expect-block
-      - text
     reads: []
