@@ -360,7 +360,7 @@ jobs:
           archive="deepsource_${DEEPSOURCE_CLI_VERSION}_linux_amd64.tar.gz"
           dir="$RUNNER_TEMP/deepsource"
           mkdir -p "$dir"
-          curl --fail --silent --show-error --location --retry 3 \
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 \
             --output "$dir/$archive" "https://cli.deepsource.com/build/$archive"
           echo "$DEEPSOURCE_CLI_SHA256  $dir/$archive" | sha256sum --check --strict
           tar -xzf "$dir/$archive" -C "$dir" deepsource
