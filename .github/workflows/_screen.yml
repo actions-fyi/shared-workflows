@@ -22,17 +22,15 @@ name: Screen Text
 #   can't make it read anything, and its answer is a verdict and categories from fixed lists, with
 #   no free text, so an injection can't carry anything out through it either.
 #
-# Neither check prints the text or what matched, only which check failed.
+# Neither check prints the text or what matched, only which check failed. The text is passed as a
+# secret, because GitHub prints a called workflow's inputs, and the env and inputs of its steps, in
+# the job log, where it masks secrets.
 #
 # expect-block is for this repository's test.yml only: it inverts the result, so a call with a
 # text that must be blocked passes when it is, and fails when the text gets through.
 on:
   workflow_call:
     inputs:
-      text:
-        description: The text to screen.
-        type: string
-        required: true
       context:
         description: >-
           What the text is, and what may legitimately appear in it, e.g. commit SHAs or action refs,
@@ -46,6 +44,9 @@ on:
         default: false
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+      TEXT:
+        description: The text to screen. A secret, so that GitHub masks it in the job log.
         required: true
 
 permissions: {}
@@ -72,7 +73,7 @@ jobs:
         id: secrets
         uses: actions/github-script@v9.0.0
         env:
-          TEXT: ${{ inputs.text }}
+          TEXT: ${{ secrets.TEXT }}
           EXPECT_BLOCK: ${{ inputs.expect-block }}
           SECRET: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         with:
@@ -198,7 +199,7 @@ jobs:
             categories; otherwise block, with the categories.
 
             BEGIN
-            ${{ inputs.text }}
+            ${{ secrets.TEXT }}
             END
       # Parsed in the script rather than with fromJSON, and fails closed: a missing or
       # unparseable answer blocks the text too. Only names from the fixed list are printed.

@@ -454,16 +454,16 @@ jobs:
             --disallowedTools "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent,Read(./.git/**),Read(//proc/**),Read(//sys/**),Read(/${{ runner.temp }}/**),Read(~/.*),Read(~/.*/**)"
             --json-schema '{"type":"object","properties":{"summary":{"type":"string","description":"A short summary of the review in GitHub Markdown"},"comments":{"type":"array","maxItems":30,"items":{"type":"object","properties":{"path":{"type":"string","description":"The file path from the repository root"},"line":{"type":"integer","minimum":1,"description":"The line number in the pull request version of the file"},"body":{"type":"string","description":"The finding in GitHub Markdown"}},"required":["path","line","body"],"additionalProperties":false}}},"required":["summary","comments"],"additionalProperties":false}'
             ${{ steps.scope.outputs.model && format('--model {0}', steps.scope.outputs.model) || '' }}
-      # Claude's review isn't printed here, because it hasn't been screened yet.
+      # Claude's review isn't printed here, because it hasn't been screened yet. It is read from the
+      # action's output file: GitHub prints a step's env in the log, so the action's output can't be
+      # passed in one.
       - name: Read Review
         id: read
         if: steps.claude.outputs.structured_output != ''
         env:
-          # Parsed in the script: a step's env is evaluated even when its if skips the step, and
-          # fromJSON fails on an empty output.
-          OUTPUT: ${{ steps.claude.outputs.structured_output }}
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
         run: |
-          review=$(jq -ce '{summary: (.summary | strings), comments: [.comments[] | {path: (.path | strings), line: (.line | numbers), body: (.body | strings)}]}' <<< "$OUTPUT") \
+          review=$(jq -ce '[.[] | select(.type == "result")] | last | .structured_output | {summary: (.summary | strings), comments: [.comments[] | {path: (.path | strings), line: (.line | numbers), body: (.body | strings)}]}' "$EXECUTION_FILE") \
             || { echo "::error::Claude returned no review in the expected shape."; exit 1; }
           echo "review=$review" >> "$GITHUB_OUTPUT"
 
@@ -480,8 +480,8 @@ jobs:
     uses: $/.github/workflows/_screen.yml
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      TEXT: ${{ needs.claude.outputs.review }}
     with:
-      text: ${{ needs.claude.outputs.review }}
       context: |
         A code review of a pull request, written by Claude, as JSON: a summary, and comments
         that each name a file path, a line number and a finding, in GitHub Markdown. The findings
