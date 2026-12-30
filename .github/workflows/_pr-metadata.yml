@@ -512,8 +512,8 @@ jobs:
     uses: $/.github/workflows/_screen.yml
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      TEXT: ${{ needs.rewrite.outputs.title }}
     with:
-      text: ${{ needs.rewrite.outputs.title }}
       context: |
         A pull request title, written by Claude, in the Conventional Commits form
         `type(scope): subject`, optionally with `!` before the colon, on one line of at most 100
@@ -918,8 +918,8 @@ jobs:
     uses: $/.github/workflows/_screen.yml
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      TEXT: ${{ needs.description.outputs.description }}
     with:
-      text: ${{ needs.description.outputs.description }}
       context: |
         A pull request description, written by Claude for reviewers from the commits and the
         diff, in GitHub Markdown: a sentence or two on what the change does and why, then a short

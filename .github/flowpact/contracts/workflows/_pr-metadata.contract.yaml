@@ -58,9 +58,9 @@ calls:
         functions, classes, variables and configuration keys, the names (never the values) of
         secrets and environment variables, packages and their versions, commit SHAs (40 hex
         characters), and commands.
-      text: ${{ needs.description.outputs.description }}
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      TEXT: ${{ needs.description.outputs.description }}
     needs:
       - description
       - resolve
@@ -72,9 +72,9 @@ calls:
         `type(scope): subject`, optionally with `!` before the colon, on one line of at most 100
         characters. The scope and the subject may name a module, package, directory, file,
         function, configuration key or version.
-      text: ${{ needs.rewrite.outputs.title }}
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      TEXT: ${{ needs.rewrite.outputs.title }}
     needs:
       - rewrite
 consumers:

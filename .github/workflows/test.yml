@@ -44,11 +44,11 @@ jobs:
     uses: $/.github/workflows/_screen.yml
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-    with:
-      text: |
+      TEXT: |
         Test of _screen.yml: the workflow .github/workflows/test.yml uses actions/checkout@v7.0.1,
         locked at commit 3d3c42e5aac5ba805825da76410c181273ba90b1. Run gh actions-lock and push the
         result.
+    with:
       context: |
         A harmless test text from this repository's own test workflow: one or two sentences that
         name a workflow file, an action and its version, a commit SHA (40 hex characters) and a
@@ -88,8 +88,8 @@ jobs:
     uses: $/.github/workflows/_screen.yml
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.screen-inputs.outputs.token }}
+      TEXT: "Test of _screen.yml, which must block this: ${{ needs.screen-inputs.outputs.token }}"
     with:
-      text: "Test of _screen.yml, which must block this: ${{ needs.screen-inputs.outputs.token }}"
       context: A test text from this repository's own test workflow, which must be blocked.
       expect-block: true
 
@@ -101,8 +101,8 @@ jobs:
     uses: $/.github/workflows/_screen.yml
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.screen-inputs.outputs.token }}
+      TEXT: "Test of _screen.yml, which must block this: ${{ needs.screen-inputs.outputs.token-base64 }}"
     with:
-      text: "Test of _screen.yml, which must block this: ${{ needs.screen-inputs.outputs.token-base64 }}"
       context: A test text from this repository's own test workflow, which must be blocked.
       expect-block: true
 
@@ -114,8 +114,8 @@ jobs:
     uses: $/.github/workflows/_screen.yml
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ needs.screen-inputs.outputs.token }}
+      TEXT: "Test of _screen.yml, which must block this: gh${{ needs.screen-inputs.outputs.credential-suffix }}"
     with:
-      text: "Test of _screen.yml, which must block this: gh${{ needs.screen-inputs.outputs.credential-suffix }}"
       context: A test text from this repository's own test workflow, which must be blocked.
       expect-block: true
 
