@@ -36,12 +36,15 @@ name: Test
 #   native binary either way. The dependencies are installed by the step below, not by the action's
 #   run_install, so every manager installs with the same frozen-lockfile flags. Yarn comes from
 #   Corepack, in the version packageManager pins.
-# - Verifies the registry signatures of what was installed, so a package that was tampered with
-#   after publishing fails: npm audit signatures for npm, which also verifies provenance
-#   attestations, and pnpm audit signatures for pnpm 11 and later, which verifies the signatures
-#   only. pnpm 10 and earlier have no such command, so the step skips them with a warning; Yarn and
-#   Bun skip it. It doesn't audit for known vulnerabilities: a new advisory would fail unrelated
-#   pull requests, and Renovate and Dependabot alerts report those.
+# - Verifies the registry signatures of the locked packages before any install script runs, so a
+#   package that was tampered with after publishing fails before it runs code: npm audit
+#   signatures for npm, which also verifies provenance attestations, and pnpm audit signatures for
+#   pnpm 11 and later, which verifies the signatures only. npm reads the packages from
+#   node_modules, so it installs twice: with --ignore-scripts for the check, then regularly. pnpm
+#   reads only the lockfile. pnpm 10 and earlier have no such command, so the step skips them with
+#   a warning; Yarn and Bun skip it. For those the scripts run unchecked. It doesn't audit for
+#   known vulnerabilities: a new advisory would fail unrelated pull requests, and Renovate and
+#   Dependabot alerts report those.
 # - Runs each script of the scripts input that package.json defines, in the given order, and skips
 #   the ones it doesn't. Every script runs even after one failed, so a pull request sees all its
 #   failures at once; the job summary lists each result, and each failure is an error annotation.
@@ -401,27 +404,12 @@ jobs:
         run: |
           command -v corepack > /dev/null || npm install --global "corepack@$COREPACK_VERSION"
           corepack enable
-      - name: Install Dependencies
-        if: needs.project.outputs.install == 'true'
-        run: |
-          case "$MANAGER" in
-            npm) npm ci ;;
-            pnpm) pnpm install --frozen-lockfile ;;
-            yarn)
-              if [[ "$(yarn --version)" == 1.* ]]; then
-                yarn install --frozen-lockfile
-              else
-                yarn install --immutable
-              fi
-              ;;
-            bun) bun install --frozen-lockfile ;;
-          esac
-      # Drops what the restored store holds but this install doesn't reference, before the post
-      # step of pnpm/action-setup saves it, so the cache doesn't grow with every lockfile change.
-      # The action only prunes when it ran the install itself.
-      - name: Prune pnpm Store
-        if: needs.project.outputs.install == 'true' && needs.project.outputs.manager == 'pnpm'
-        run: pnpm store prune
+      # npm audit signatures reads the packages from node_modules, so they're installed for it
+      # first, without running a script. pnpm audit signatures needs only the lockfile.
+      - name: Install Without Scripts
+        if: needs.project.outputs.install == 'true' && needs.project.outputs.manager == 'npm'
+        run: npm ci --ignore-scripts
+      # Before any install script runs, so a package that was tampered with never runs its own.
       # Fails when a signature or attestation doesn't verify, and passes when there is nothing to
       # verify: without dependencies npm and pnpm exit with an error, which isn't a finding.
       - name: Verify Registry Signatures
@@ -448,6 +436,30 @@ jobs:
           echo "$output"
           (( status != 0 )) && grep -q ERR_PNPM_AUDIT_NO_PACKAGES <<< "$output" && none
           exit "$status"
+      # The regular install, with the scripts of the dependencies and of the package itself. npm ci
+      # starts over from npm's cache: npm rebuild would skip the package's prepare script, and fail
+      # on an optional dependency whose script fails, which npm ci tolerates.
+      - name: Install Dependencies
+        if: needs.project.outputs.install == 'true'
+        run: |
+          case "$MANAGER" in
+            npm) npm ci ;;
+            pnpm) pnpm install --frozen-lockfile ;;
+            yarn)
+              if [[ "$(yarn --version)" == 1.* ]]; then
+                yarn install --frozen-lockfile
+              else
+                yarn install --immutable
+              fi
+              ;;
+            bun) bun install --frozen-lockfile ;;
+          esac
+      # Drops what the restored store holds but this install doesn't reference, before the post
+      # step of pnpm/action-setup saves it, so the cache doesn't grow with every lockfile change.
+      # The action only prunes when it ran the install itself.
+      - name: Prune pnpm Store
+        if: needs.project.outputs.install == 'true' && needs.project.outputs.manager == 'pnpm'
+        run: pnpm store prune
       - name: Run Scripts
         id: scripts
         env:
