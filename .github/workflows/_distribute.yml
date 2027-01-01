@@ -667,6 +667,7 @@ jobs:
               ? { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET }
               : {};
             let token = '';
+            let batch = false;
             const bao = async (method, route, body) => {
               const response = await fetch(`${env.OPENBAO_ADDRESS}/v1/${route}`, {
                 method,
@@ -707,6 +708,7 @@ jobs:
             try {
               const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role: env.OPENBAO_ROLE, jwt });
               token = login.auth.client_token;
+              batch = login.auth.token_type === 'batch';
               core.setSecret(token);
               ({ data: credentials } = await bao('GET', env.OPENBAO_CREDENTIALS));
             } catch (error) {
@@ -715,7 +717,8 @@ jobs:
                 : `Getting R2 credentials from OpenBao failed: ${error.message}`);
               return;
             } finally {
-              if (token) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+              // OpenBao can't revoke batch tokens; they expire on their own.
+              if (token && !batch) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
             }
             const { r2_access_key_id: id, r2_secret_access_key: secret, r2_endpoint: endpoint } = credentials ?? {};
             if (!id || !secret || !/^https:\/\/[a-z0-9]+\.r2\.cloudflarestorage\.com$/.test(endpoint ?? '')) {

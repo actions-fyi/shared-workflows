@@ -227,6 +227,7 @@ jobs:
               ? { 'CF-Access-Client-Id': env.CF_ACCESS_CLIENT_ID, 'CF-Access-Client-Secret': env.CF_ACCESS_CLIENT_SECRET }
               : {};
             let token = '';
+            let batch = false;
             const bao = async (method, route, body) => {
               const response = await fetch(`${env.OPENBAO_ADDRESS}/v1/${route}`, {
                 method,
@@ -257,6 +258,7 @@ jobs:
             try {
               const login = await bao('POST', `auth/${env.OPENBAO_AUTH_PATH}/login`, { role: env.OPENBAO_ROLE, jwt });
               token = login.auth.client_token;
+              batch = login.auth.token_type === 'batch';
               core.setSecret(token);
             } catch (error) {
               core.setFailed(Object.keys(access).length === 0
@@ -285,7 +287,8 @@ jobs:
                 core.info(`Signed ${file}`);
               }
             } finally {
-              await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
+              // OpenBao can't revoke batch tokens; they expire on their own.
+              if (!batch) await bao('POST', 'auth/token/revoke-self').catch(() => core.warning('Revoking the OpenBao token failed; it expires on its own.'));
             }
       # Every signature against the release key's public half, whose fingerprint Sign Files checked.
       # A cleartext signature's text must also be the file, up to what a cleartext signature
