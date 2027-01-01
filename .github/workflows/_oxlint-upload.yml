@@ -1,0 +1,109 @@
+name: Upload Oxlint Results
+# A reusable workflow, not a ruleset workflow. It lives in actions-fyi/shared-workflows, which
+# releases it under immutable tags. Workflows in other repositories call it by full path and tag. It
+# runs as part of the caller's run, in the target repository's context: the caller's event, token
+# and secrets.
+#
+# The _ prefix marks a shared workflow: called only with workflow_call, never by events or rulesets.
+#
+# It uploads the oxlint results that _typescript.yml handed on earlier in the same run to code
+# scanning, where the Security tab lists every finding on the default branch and closes an alert
+# once its code is fixed. The caller's job needs the job that calls _typescript.yml, and runs with
+# if: !cancelled(), because a run that failed on a blocking finding has results as well.
+#
+# Only a push to the default branch of a public repository uploads; anywhere else the job is
+# skipped. Pull requests and merge groups have oxlint's annotations instead, and code scanning needs
+# GitHub Code Security in a private or internal repository. It is a workflow of its own, rather than
+# a job of _typescript.yml, so that no job that runs the repository's code holds
+# security-events: write, and so that the callers for pull requests don't have to grant it.
+#
+# The artifact's contract, which _typescript.yml's check job follows:
+# - Its name is oxlint.<directory>, with the package's directory in letters, digits, _ and -, or
+#   oxlint.root.
+# - It holds one file, <directory>.sarif or root.sarif, with one run, whose paths are relative to
+#   the repository's root.
+# Without such an artifact nothing is uploaded, and existing alerts stay as they are: the repository
+# has no package, or the package depends on oxlint and lints itself.
+#
+# The package's scripts and its dependencies ran in the job that wrote the artifact, so each file's
+# tool name and category are overwritten: a file can't pass for another tool's results, such as
+# CodeQL's, or replace them.
+#
+# Where the egress firewall enforces, the upload needs api.github.com and uploads.github.com, like
+# _codeql.yml's.
+#
+# The calling job must grant the union of what the jobs below declare, or the call fails before
+# anything runs:
+#   actions: read          # upload: let upload-sarif read the workflow run
+#   contents: read         # upload: check out
+#   security-events: write # upload: upload the results to code scanning
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  upload:
+    name: Upload to Code Scanning
+    if: >-
+      github.event_name == 'push'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && !github.event.repository.private
+      && github.repository_owner == 'actions-fyi'
+    runs-on: ubuntu-24.04-firewall
+    timeout-minutes: 10
+    permissions:
+      contents: read # Check the repository out, and let the egress firewall read its policy
+      security-events: write # Upload the results to code scanning
+      actions: read # Let upload-sarif read the workflow run
+    steps:
+      # Only read: upload-sarif fingerprints each finding by the code around it, so an alert stays
+      # the same one when its line moves. oxlint writes no fingerprints.
+      - name: Checkout Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Oxlint Results
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: oxlint.*
+          path: ${{ runner.temp }}/oxlint
+          merge-multiple: true
+      - name: Prepare Oxlint Results
+        id: prepare
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const source = path.join(process.env.RUNNER_TEMP, 'oxlint');
+            const target = path.join(process.env.RUNNER_TEMP, 'oxlint-sarif');
+            fs.mkdirSync(target);
+
+            const files = fs.existsSync(source) ? fs.readdirSync(source).sort() : [];
+            for (const file of files) {
+              const label = /^([A-Za-z0-9_-]+)\.sarif$/.exec(file)?.[1];
+              if (!label) {
+                core.setFailed('A file\'s name doesn\'t follow the contract of _oxlint-upload.yml.');
+                return;
+              }
+              const sarif = JSON.parse(fs.readFileSync(path.join(source, file), 'utf8'));
+              if (sarif.runs?.length !== 1) {
+                core.setFailed(`${file} isn't SARIF with one run.`);
+                return;
+              }
+              const [run] = sarif.runs;
+              run.tool = { driver: { ...run.tool?.driver, name: 'oxlint' } };
+              run.automationDetails = { id: `oxlint/${label}/` };
+              fs.writeFileSync(path.join(target, file), JSON.stringify(sarif));
+              core.info(`${file}: ${run.results?.length ?? 0} findings`);
+            }
+            if (files.length === 0) {
+              core.notice('The run handed on no oxlint results, so nothing is uploaded.');
+            }
+            core.setOutput('found', files.length > 0);
+      - name: Upload Oxlint Results
+        if: steps.prepare.outputs.found == 'true'
+        uses: github/codeql-action/upload-sarif@v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/oxlint-sarif
