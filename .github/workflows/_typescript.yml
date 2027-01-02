@@ -179,7 +179,7 @@ env:
   PNPM_VERSION: 12.31.0
   # Compares the exported API of a published library; see API level at the top.
   # renovate: datasource=npm depName=semver-checks
-  SEMVER_CHECKS_VERSION: 0.18.0
+  SEMVER_CHECKS_VERSION: 0.19.0
   # Lints a package that doesn't depend on oxlint itself; see the top.
   # renovate: datasource=npm depName=oxlint
   OXLINT_VERSION: 1.100.0
